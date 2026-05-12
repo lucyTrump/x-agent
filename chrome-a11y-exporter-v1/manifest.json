@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Primary Column HTML Exporter (v1)",
+  "version": "1.0.1",
+  "description": "Legacy v1 x-agent extension for /upload, /trigger-task, and /task-result.",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "alarms",
+    "storage",
+    "sidePanel"
+  ],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "side_panel": {
+    "default_path": "sidepanel.html"
+  },
+  "action": {
+    "default_title": "Capture Primary HTML (v1)",
+    "default_popup": "popup.html"
+  }
+}

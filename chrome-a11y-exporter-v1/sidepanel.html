@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>X-Agent v1 侧边栏</title>
+    <style>
+      :root {
+        --bg: #faf7ef;
+        --ink: #1f2937;
+        --muted: #6b7280;
+        --panel: #ffffff;
+        --border: rgba(15, 23, 42, 0.12);
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        font-family:
+          "Iowan Old Style", "Palatino Linotype", "Noto Serif SC", serif;
+        color: var(--ink);
+        background: var(--bg);
+      }
+      h1 {
+        margin: 0;
+        font-size: 18px;
+      }
+      p {
+        margin: 8px 0 12px;
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 240px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 10px;
+        background: var(--panel);
+        color: var(--ink);
+        font-size: 12px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        resize: vertical;
+      }
+      .row {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      button {
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        background: #fff;
+        color: var(--ink);
+        padding: 6px 12px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>X-Agent v1 命令侧边栏</h1>
+    <p>显示 v1 插件最近收到的任务，方便核对旧协议是否正常派发。</p>
+    <div class="row">
+      <button id="refreshBtn" type="button">刷新</button>
+      <button id="clearBtn" type="button">清空日志</button>
+    </div>
+    <textarea id="commandLog" readonly placeholder="暂无命令记录"></textarea>
+    <script src="sidepanel.js"></script>
+  </body>
+</html>

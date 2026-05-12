@@ -1,0 +1,4 @@
+# Windows / 非 macOS：Web 服务与解析依赖（不含 PyObjC；本机 Quartz 滚轮相关能力仅在 macOS 完整包中提供）
+flask
+flask-sock
+beautifulsoup4

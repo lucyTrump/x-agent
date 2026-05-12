@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.pyc
+.pycache/
+
+.pytest_cache/
+
+# 抓取与上传产物（历史目录，可保留忽略）
+
+# SQLite 库（含分析库、设置库，可能含脱敏前的集成配置）
+data/*.db
+*.db
+
+# 本地环境变量（仅 .env.example 可提交）
+.env
+.env.*
+!.env.example
+
+# 系统杂项
+.DS_Store
+Thumbs.db

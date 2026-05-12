@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>X-Agent v1 Exporter</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f4efe5;
+        --panel: rgba(255, 252, 246, 0.94);
+        --panel-edge: rgba(110, 84, 37, 0.14);
+        --ink: #1f2937;
+        --muted: #6b7280;
+        --accent: #8a5a12;
+        --accent-strong: #6f4512;
+        --secondary: #1f4b5c;
+        --secondary-strong: #143946;
+        --shadow: 0 18px 40px rgba(76, 55, 20, 0.12);
+      }
+      body {
+        margin: 0;
+        padding: 14px;
+        width: 340px;
+        color: var(--ink);
+        background:
+          radial-gradient(
+            circle at top right,
+            rgba(138, 90, 18, 0.18),
+            transparent 34%
+          ),
+          radial-gradient(
+            circle at bottom left,
+            rgba(31, 75, 92, 0.15),
+            transparent 28%
+          ),
+          var(--bg);
+        font-family:
+          "Iowan Old Style", "Palatino Linotype", "Noto Serif SC", serif;
+      }
+      .shell {
+        border: 1px solid var(--panel-edge);
+        border-radius: 22px;
+        padding: 16px;
+        background: var(--panel);
+        box-shadow: var(--shadow);
+        backdrop-filter: blur(18px);
+      }
+      h1 {
+        margin: 0;
+        font-size: 19px;
+        letter-spacing: 0.02em;
+      }
+      .subhead {
+        margin: 6px 0 14px;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted);
+      }
+      label {
+        display: block;
+        margin: 10px 0 6px;
+        font-size: 12px;
+        color: var(--muted);
+        letter-spacing: 0.04em;
+      }
+      input,
+      textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid rgba(15, 23, 42, 0.12);
+        background: rgba(255, 255, 255, 0.8);
+        color: var(--ink);
+        outline: none;
+      }
+      textarea {
+        border-radius: 14px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+      }
+      input:focus,
+      textarea:focus {
+        border-color: rgba(138, 90, 18, 0.45);
+        box-shadow: 0 0 0 4px rgba(138, 90, 18, 0.12);
+      }
+      button {
+        margin-top: 10px;
+        width: 100%;
+        padding: 11px 12px;
+        border: none;
+        border-radius: 999px;
+        color: white;
+        background: linear-gradient(
+          135deg,
+          var(--accent),
+          var(--accent-strong)
+        );
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        cursor: pointer;
+        box-shadow: 0 10px 24px rgba(111, 69, 18, 0.22);
+      }
+      button.secondary {
+        background: linear-gradient(
+          135deg,
+          var(--secondary),
+          var(--secondary-strong)
+        );
+        box-shadow: 0 10px 24px rgba(20, 57, 70, 0.18);
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+        box-shadow: none;
+      }
+      .hint {
+        margin-top: 8px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--muted);
+        white-space: pre-wrap;
+      }
+      #status {
+        margin-top: 14px;
+        padding: 10px 12px;
+        border-radius: 14px;
+        background: rgba(255, 255, 255, 0.74);
+        font-size: 12px;
+        white-space: pre-wrap;
+      }
+      .divider {
+        margin: 16px 0;
+        height: 1px;
+        background: linear-gradient(
+          90deg,
+          transparent,
+          rgba(110, 84, 37, 0.28),
+          transparent
+        );
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <h1>X-Agent v1 采集控制台</h1>
+      <p class="subhead">
+        面向 v1 Flask 服务端：上传走 /upload，HTTP 轮询走
+        /trigger-task，结果回传走 /task-result。
+      </p>
+
+      <label for="endpoint">v1 上传地址</label>
+      <input
+        id="endpoint"
+        type="url"
+        placeholder="http://127.0.0.1:8787/upload"
+      />
+      <div class="hint" id="endpointHint">
+        请输入完整的 v1 上传地址，例如 http://127.0.0.1:8787/upload
+      </div>
+
+      <button id="save">保存地址</button>
+      <button id="openSidePanel" class="secondary">打开侧边栏</button>
+      <button id="pollNow" class="secondary">立即轮询旧任务接口</button>
+      <button id="preview" class="secondary">先预览抓取结果</button>
+      <button id="capture" disabled>确认无误后上传一次</button>
+
+      <div class="divider"></div>
+      <label for="testScrollLines">测试滚动：行数</label>
+      <input id="testScrollLines" type="number" min="1" max="500" value="20" />
+      <label for="testScrollTick">每行像素 scrollTickPx</label>
+      <input id="testScrollTick" type="number" min="1" max="400" value="72" />
+      <button id="testScroll" type="button" class="secondary">
+        测试插件内滚动
+      </button>
+
+      <div id="status"></div>
+      <label for="wsStatus">WS 连接状态</label>
+      <textarea
+        id="wsStatus"
+        rows="4"
+        readonly
+        placeholder="等待 WebSocket 状态..."
+      ></textarea>
+      <label for="receivedCommands">最近收到的服务端命令</label>
+      <textarea
+        id="receivedCommands"
+        rows="7"
+        readonly
+        placeholder="等待服务端下发命令..."
+      ></textarea>
+      <label for="serverEvents">服务端通信日志</label>
+      <textarea
+        id="serverEvents"
+        rows="6"
+        readonly
+        placeholder="等待插件与服务端通信..."
+      ></textarea>
+      <label for="previewContent">innerHTML 预览（前 800 字符）</label>
+      <textarea id="previewContent" rows="8" readonly></textarea>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

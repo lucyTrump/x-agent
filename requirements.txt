@@ -1,0 +1,8 @@
+# PyObjC：固定 11.1 系列，使用 PyPI 上的 macOS 预编译 wheel，避免从源码编译
+# （源码编译在较新 Xcode/Clang 下常因 -Werror 失败，见你终端里的 pyobjc-core 报错）
+flask
+flask-sock
+beautifulsoup4
+pyobjc-core==11.1
+pyobjc-framework-Cocoa==11.1
+pyobjc-framework-Quartz==11.1
