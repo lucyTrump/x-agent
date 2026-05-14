@@ -39,11 +39,13 @@ class RouteIntegrationTest(unittest.TestCase):
         self.db_path = db_path
         self.analysis_path = analysis_path
         self.settings_path = settings_path
+        self.airdrop_publish_path = app.Path(settings_path).parent / 'airdrop-publish-test.db'
         self.client = app.app.test_client()
 
         self.original_db_path = app.DB_PATH
         self.original_analysis_db_path = app.ANALYSIS_DB_PATH
         self.original_settings_db_path = app.SETTINGS_DB_PATH
+        self.original_airdrop_publish_db_path = app.AIRDROP_PUBLISH_DB_PATH
         self.original_db_initialized = app._db_initialized
         self.original_analysis_db_initialized = app._analysis_db_initialized
         self.original_ensure_analysis_schedule_started = app._ensure_analysis_schedule_started
@@ -63,6 +65,7 @@ class RouteIntegrationTest(unittest.TestCase):
         self.original_analysis_poll_sec = app.ANALYSIS_POLL_SEC
         self.original_analysis_max_tweets_hard = app.ANALYSIS_MAX_TWEETS_HARD
         self.original_analysis_max_chars = app.ANALYSIS_MAX_CHARS
+        self.original_analysis_timeout_sec = app.ANALYSIS_TIMEOUT_SEC
         self.original_analysis_trigger_min_tweets = app.ANALYSIS_TRIGGER_MIN_TWEETS
         self.original_analysis_trigger_min_chars = app.ANALYSIS_TRIGGER_MIN_CHARS
         self.original_default_run_rounds = app.DEFAULT_RUN_ROUNDS
@@ -75,7 +78,6 @@ class RouteIntegrationTest(unittest.TestCase):
         self.original_openai_baseurl = app.OPENAI_BASEURL
         self.original_openai_model = app.OPENAI_MODEL
         self.original_openai_key = app.OPENAI_KEY
-        self.original_openai_providers = app.OPENAI_PROVIDERS
         self.original_telegram_chat_id = app.TELEGRAM_CHAT_ID
         self.original_telegram_bot_token = app.TELEGRAM_BOT_TOKEN
         self.original_get_agent_ws_status = app._get_agent_ws_status
@@ -84,6 +86,7 @@ class RouteIntegrationTest(unittest.TestCase):
         app.DB_PATH = app.Path(db_path)
         app.ANALYSIS_DB_PATH = app.Path(analysis_path)
         app.SETTINGS_DB_PATH = app.Path(settings_path)
+        app.AIRDROP_PUBLISH_DB_PATH = self.airdrop_publish_path
         app._db_initialized = False
         app._analysis_db_initialized = False
         app._run_sequence_schedule_state.thread = None
@@ -101,6 +104,7 @@ class RouteIntegrationTest(unittest.TestCase):
         app.DB_PATH = self.original_db_path
         app.ANALYSIS_DB_PATH = self.original_analysis_db_path
         app.SETTINGS_DB_PATH = self.original_settings_db_path
+        app.AIRDROP_PUBLISH_DB_PATH = self.original_airdrop_publish_db_path
         app._db_initialized = self.original_db_initialized
         app._analysis_db_initialized = self.original_analysis_db_initialized
         app._ensure_analysis_schedule_started = self.original_ensure_analysis_schedule_started
@@ -120,6 +124,7 @@ class RouteIntegrationTest(unittest.TestCase):
         app.ANALYSIS_POLL_SEC = self.original_analysis_poll_sec
         app.ANALYSIS_MAX_TWEETS_HARD = self.original_analysis_max_tweets_hard
         app.ANALYSIS_MAX_CHARS = self.original_analysis_max_chars
+        app.ANALYSIS_TIMEOUT_SEC = self.original_analysis_timeout_sec
         app.ANALYSIS_TRIGGER_MIN_TWEETS = self.original_analysis_trigger_min_tweets
         app.ANALYSIS_TRIGGER_MIN_CHARS = self.original_analysis_trigger_min_chars
         app.DEFAULT_RUN_ROUNDS = self.original_default_run_rounds
@@ -132,13 +137,13 @@ class RouteIntegrationTest(unittest.TestCase):
         app.OPENAI_BASEURL = self.original_openai_baseurl
         app.OPENAI_MODEL = self.original_openai_model
         app.OPENAI_KEY = self.original_openai_key
-        app.OPENAI_PROVIDERS = self.original_openai_providers
         app.TELEGRAM_CHAT_ID = self.original_telegram_chat_id
         app.TELEGRAM_BOT_TOKEN = self.original_telegram_bot_token
         app._get_agent_ws_status = self.original_get_agent_ws_status
         app.execute_run_sequence = self.original_execute_run_sequence_flow
         app._analysis_schedule_state.interval_sec = self.original_analysis_poll_sec
         app._schedule_stop.set()
+        app._load_openai_provider_catalog_from_store([])
         try:
             os.remove(self.db_path)
         except FileNotFoundError:
@@ -149,6 +154,10 @@ class RouteIntegrationTest(unittest.TestCase):
             pass
         try:
             os.remove(self.settings_path)
+        except FileNotFoundError:
+            pass
+        try:
+            os.remove(str(self.airdrop_publish_path))
         except FileNotFoundError:
             pass
 
@@ -204,6 +213,78 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertEqual(payload['lastRunSequenceAt'], '2026-04-26T10:00:00Z')
         self.assertIsNotNone(payload['nextScheduledRunAt'])
         self.assertGreater(app._run_sequence_schedule_state.next_due_unix, 100.0)
+
+    def test_merge_run_sequence_request_uses_template_then_overrides(self) -> None:
+        app._run_sequence_schedule_state.template_body = {
+            'rounds': 2,
+            'scrollLines': 5,
+            'scrollMode': 'plugin',
+            'scrollTickPx': 60,
+        }
+        merged_empty = app._merge_run_sequence_request_with_schedule_template({})
+        self.assertEqual(merged_empty['rounds'], 2)
+        self.assertEqual(merged_empty['scrollLines'], 5)
+        self.assertEqual(merged_empty['scrollMode'], 'plugin')
+        merged_partial = app._merge_run_sequence_request_with_schedule_template({'rounds': 9})
+        self.assertEqual(merged_partial['rounds'], 9)
+        self.assertEqual(merged_partial['scrollLines'], 5)
+        merged_strip = app._merge_run_sequence_request_with_schedule_template(
+            {'intervalSec': 180, 'rounds': 1},
+        )
+        self.assertNotIn('intervalSec', merged_strip)
+        self.assertEqual(merged_strip['rounds'], 1)
+
+    def test_merge_schedule_start_template_body_preserves_existing(self) -> None:
+        app._run_sequence_schedule_state.template_body = {'rounds': 11, 'scrollLines': 22, 'scrollMode': 'plugin'}
+        merged = app._merge_schedule_start_template_body(
+            {'intervalSec': 300, 'immediateFirstRun': False, 'scrollTickPx': 99},
+        )
+        self.assertEqual(merged['rounds'], 11)
+        self.assertEqual(merged['scrollLines'], 22)
+        self.assertEqual(merged['scrollTickPx'], 99)
+
+    def test_schedule_patch_params_when_stopped_persists(self) -> None:
+        app._get_agent_ws_status = lambda: {'connected': True}
+        app._run_sequence_schedule_state.enabled = False
+        app._run_sequence_schedule_state.thread = None
+        app._run_sequence_schedule_state.interval_sec = 900
+        app._run_sequence_schedule_state.template_body = {'rounds': 4, 'scrollMode': 'plugin'}
+        app._run_sequence_schedule_state.last_immediate = False
+
+        response = self.client.patch(
+            '/schedule/run-sequence/params',
+            json={'intervalSec': 1200, 'rounds': 6, 'immediateFirstRun': True, 'scrollMode': 'plugin'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(app._run_sequence_schedule_state.interval_sec, 1200)
+        self.assertEqual(app._run_sequence_schedule_state.template_body.get('rounds'), 6)
+        self.assertTrue(app._run_sequence_schedule_state.last_immediate)
+        stored = app.load_settings(app.SETTINGS_DB_PATH)['run_sequence_schedule']
+        self.assertFalse(stored['enabled'])
+        self.assertEqual(stored['intervalSec'], 1200)
+        self.assertTrue(stored['immediateFirstRun'])
+        self.assertEqual(stored['templateBody']['rounds'], 6)
+
+    def test_schedule_start_merges_with_existing_template_body(self) -> None:
+        app._require_agent_connected = lambda: None
+        app.threading.Thread = _FakeScheduleThread
+        app._run_sequence_schedule_state.template_body = {
+            'rounds': 11,
+            'scrollLines': 22,
+            'scrollMode': 'plugin',
+        }
+
+        response = self.client.post(
+            '/schedule/run-sequence/start',
+            json={'intervalSec': 600, 'immediateFirstRun': False, 'scrollTickPx': 77, 'scrollMode': 'plugin'},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        tb = app._run_sequence_schedule_state.template_body
+        self.assertEqual(tb.get('rounds'), 11)
+        self.assertEqual(tb.get('scrollLines'), 22)
+        self.assertEqual(tb.get('scrollTickPx'), 77)
 
     def test_schedule_status_marks_collecting_when_run_lock_held(self) -> None:
         app._run_sequence_schedule_state.thread = _FakeAliveThread()
@@ -296,12 +377,48 @@ class RouteIntegrationTest(unittest.TestCase):
         finally:
             app.time.time = original_time_time
 
+    def test_restore_schedule_hydrates_params_when_stopped_in_store(self) -> None:
+        """停止后 enabled=false 持久化：重启进程时应仍恢复 templateBody 等供手动 run-sequence 合并。"""
+        app._ensure_settings_db_schema()
+        app.save_settings(
+            app.SETTINGS_DB_PATH,
+            {
+                'run_sequence_schedule': {
+                    'enabled': False,
+                    'intervalSec': 1200,
+                    'immediateFirstRun': True,
+                    'templateBody': {'rounds': 7, 'scrollMode': 'plugin', 'scrollLines': 40},
+                    'nextDueUnix': 0.0,
+                    'lastRunAt': '2026-04-27T12:00:00Z',
+                    'lastError': 'prior err',
+                }
+            },
+            updated_at='2026-04-27T00:00:00Z',
+        )
+        app._run_sequence_schedule_state.template_body = {}
+        app._run_sequence_schedule_state.interval_sec = 900
+
+        restored = app._restore_run_sequence_schedule_from_store()
+
+        self.assertTrue(restored)
+        self.assertFalse(app._run_sequence_schedule_state.enabled)
+        self.assertEqual(app._run_sequence_schedule_state.interval_sec, 1200)
+        self.assertEqual(app._run_sequence_schedule_state.template_body.get('rounds'), 7)
+        self.assertEqual(app._run_sequence_schedule_state.template_body.get('scrollLines'), 40)
+        self.assertTrue(app._run_sequence_schedule_state.last_immediate)
+        self.assertEqual(app._run_sequence_schedule_state.last_run_at_iso, '2026-04-27T12:00:00Z')
+        self.assertEqual(app._run_sequence_schedule_state.last_error, 'prior err')
+        self.assertEqual(app._run_sequence_schedule_state.next_due_unix, 0.0)
+        thread = app._run_sequence_schedule_state.thread
+        self.assertFalse(thread is not None and thread.is_alive())
+
     def test_schedule_page_renders(self) -> None:
         response = self.client.get('/schedule')
 
         self.assertEqual(response.status_code, 200)
         body = response.get_data(as_text=True)
         self.assertIn('run-sequence 定时任务', body)
+        self.assertIn('btnSaveSchedule', body)
         self.assertIn('btnRunNow', body)
         self.assertIn('id="runtimeSettingsForm"', body)
         self.assertIn('持久化运行参数', body)
@@ -314,7 +431,42 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertIn('x-agent 数据库浏览', body)
         self.assertIn('handle', body)
 
-    def test_analysis_page_renders_without_db(self) -> None:
+    def test_airdrop_publish_saved_get_and_save_draft(self) -> None:
+        r = self.client.get('/analysis/publish/airdrop-saved?analysis_run_id=99')
+        self.assertEqual(r.status_code, 200)
+        js = r.get_json()
+        self.assertTrue(js['ok'])
+        self.assertIsNone(js.get('rank'))
+        w = self.client.post(
+            '/analysis/publish/airdrop-save-draft',
+            json={
+                'analysisRunId': 42,
+                'draft': {'main_tweet': '你好', 'thread': ['第二段'], 'hashtags_line': '#Airdrop'},
+            },
+        )
+        self.assertEqual(w.status_code, 200)
+        g = self.client.get('/analysis/publish/airdrop-saved?analysis_run_id=42')
+        self.assertEqual(g.status_code, 200)
+        self.assertEqual(g.get_json().get('draft', {}).get('main_tweet'), '你好')
+
+    def test_airdrop_mark_posted_and_posted_map(self) -> None:
+        m = self.client.post(
+            '/analysis/publish/airdrop-mark-posted',
+            json={'analysisRunId': 77},
+        )
+        self.assertEqual(m.status_code, 200)
+        mj = m.get_json()
+        self.assertTrue(mj['ok'])
+        self.assertIn('postedToXAt', mj)
+        self.assertTrue(mj['postedToXAt'])
+        g = self.client.get('/analysis/publish/airdrop-saved?analysis_run_id=77')
+        self.assertEqual(g.status_code, 200)
+        self.assertEqual(g.get_json().get('postedToXAt'), mj['postedToXAt'])
+        mp = self.client.get('/analysis/publish/airdrop-posted-map?run_ids=77,78')
+        self.assertEqual(mp.status_code, 200)
+        pm = mp.get_json().get('postedMap') or {}
+        self.assertIn('77', pm)
+        self.assertNotIn('78', pm)
         app._ensure_analysis_schedule_started = lambda: None
         try:
             os.remove(self.analysis_path)
@@ -331,12 +483,12 @@ class RouteIntegrationTest(unittest.TestCase):
     def test_analysis_page_shows_llm_setup_hint_when_not_configured(self) -> None:
         app._ensure_analysis_schedule_started = lambda: None
         app.OPENAI_KEY = ''
-        app.OPENAI_PROVIDERS = ''
+        app._load_openai_provider_catalog_from_store([])
         try:
             response = self.client.get('/analysis')
         finally:
             app.OPENAI_KEY = self.original_openai_key
-            app.OPENAI_PROVIDERS = self.original_openai_providers
+            app._load_openai_provider_catalog_from_store([])
 
         self.assertEqual(response.status_code, 200)
         body = response.get_data(as_text=True)
@@ -353,8 +505,10 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertIn('serverSettingsForm', body)
         self.assertIn('upload_endpoint', body)
         self.assertNotIn('analysis_poll_sec', body)
-        self.assertIn('openai_model', body)
+        self.assertNotIn('id="llmSettingsForm"', body)
         self.assertIn('telegram_bot_token', body)
+        self.assertIn('oaCatalogSection', body)
+        self.assertIn('oaBtnAddGateway', body)
 
         update_response = self.client.post(
             '/settings/runtime',
@@ -387,6 +541,9 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         settings = payload['settings']
+        self.assertIn('openaiCatalog', payload)
+        self.assertEqual(payload['openaiCatalog']['items'], [])
+        self.assertIn('openaiActive', payload)
         self.assertEqual(settings['openai_key']['value'], '***')
         self.assertEqual(settings['telegram_bot_token']['value'], '***')
         self.assertTrue(settings['openai_key']['configured'])
@@ -395,34 +552,30 @@ class RouteIntegrationTest(unittest.TestCase):
         keep_masked_response = self.client.post(
             '/settings/integrations',
             json={
-                'openai_key': '***',
                 'telegram_bot_token': '***',
-                'openai_model': 'model-after',
             },
         )
         self.assertEqual(keep_masked_response.status_code, 200)
         self.assertEqual(app.OPENAI_KEY, 'openai-secret-before')
         self.assertEqual(app.TELEGRAM_BOT_TOKEN, 'telegram-secret-before')
-        self.assertEqual(app.OPENAI_MODEL, 'model-after')
+        self.assertEqual(app.OPENAI_MODEL, 'model-before')
 
         update_sensitive_response = self.client.post(
             '/settings/integrations',
             json={
-                'openai_key': 'openai-secret-after',
                 'telegram_bot_token': 'telegram-secret-after',
                 'telegram_chat_id': 'chat-after',
             },
         )
         self.assertEqual(update_sensitive_response.status_code, 200)
-        self.assertEqual(app.OPENAI_KEY, 'openai-secret-after')
+        self.assertEqual(app.OPENAI_KEY, 'openai-secret-before')
         self.assertEqual(app.TELEGRAM_BOT_TOKEN, 'telegram-secret-after')
         self.assertEqual(app.TELEGRAM_CHAT_ID, 'chat-after')
 
         response_text = update_sensitive_response.get_data(as_text=True)
-        self.assertNotIn('openai-secret-after', response_text)
         self.assertNotIn('telegram-secret-after', response_text)
 
-    def test_runtime_settings_update_changes_execute_and_schedule_defaults(self) -> None:
+    def test_runtime_settings_propagate_to_run_sequence(self) -> None:
         captured = {}
 
         def fake_execute_run_sequence(
@@ -484,6 +637,50 @@ class RouteIntegrationTest(unittest.TestCase):
         schedule_page = self.client.get('/schedule')
         self.assertEqual(schedule_page.status_code, 200)
         self.assertIn('placeholder="11"', schedule_page.get_data(as_text=True))
+
+    def test_integration_get_includes_openai_catalog_payload(self) -> None:
+        r = self.client.get('/settings/integrations')
+        self.assertEqual(r.status_code, 200)
+        j = r.get_json()
+        self.assertIn('openaiCatalog', j)
+        self.assertIn('items', j['openaiCatalog'])
+        self.assertIn('openaiActive', j)
+
+    def test_openai_catalog_rejects_duplicate_base_and_key(self) -> None:
+        from unittest.mock import patch
+
+        app._load_openai_provider_catalog_from_store([])
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['m1']):
+            r1 = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://dup.example/v1', 'key': 'samekey'},
+            )
+            self.assertEqual(r1.status_code, 200, r1.get_json())
+            r2 = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://dup.example', 'key': 'samekey'},
+            )
+        self.assertEqual(r2.status_code, 409)
+
+    def test_openai_catalog_active_updates_model_and_credentials(self) -> None:
+        from unittest.mock import patch
+
+        app._load_openai_provider_catalog_from_store([])
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['alpha', 'beta']):
+            r1 = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://gate.test', 'key': 'secret-key'},
+            )
+        self.assertEqual(r1.status_code, 200, r1.get_json())
+        pid = r1.get_json()['entry']['id']
+        r2 = self.client.post(
+            '/settings/integrations/openai/active',
+            json={'providerId': pid, 'model': 'beta'},
+        )
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(app.OPENAI_MODEL, 'beta')
+        self.assertEqual(app.OPENAI_BASEURL, 'https://gate.test')
+        self.assertEqual(app.OPENAI_KEY, 'secret-key')
 
 
 if __name__ == '__main__':

@@ -19,9 +19,8 @@ ANALYSIS_LLM_SETUP_BANNER_HTML = (
     '<section class="panel analysis-llm-banner" role="alert">'
     "<p><strong>尚未配置可用的 LLM</strong>。"
     "手动分析与自动分析需要 OpenAI 兼容接口：请到 "
-    '<a href="/settings#settings-llm">设置 → LLM 大模型配置</a> 填写 '
-    "<strong>Base URL</strong>、<strong>API Key</strong> 与 <strong>模型名</strong>，"
-    "或在 <strong>Providers（JSON）</strong> 中配置至少一组有效的 baseurl 与 key。</p>"
+    '<a href="/settings#settings-llm">设置 → LLM 大模型配置</a>，通过「添加模型（网关）」'
+    "拉取模型列表，再在列表中<strong>切换当前模型</strong>完成配置。</p>"
     "</section>"
 )
 
@@ -412,6 +411,20 @@ _SCHEDULE_RUNTIME_SCRIPT = r"""
   const runtimePersistResult = document.getElementById('runtimePersistResult');
   if (!runtimeForm || !runtimeSaveBtn || !runtimePersistResult) return;
 
+  function applyRuntimePersistFeedback(message, kind) {
+    runtimePersistResult.textContent = message;
+    if (kind === 'error') {
+      runtimePersistResult.style.color = '#b42318';
+      runtimePersistResult.style.fontWeight = '600';
+    } else if (kind === 'success') {
+      runtimePersistResult.style.color = '#14804A';
+      runtimePersistResult.style.fontWeight = '600';
+    } else {
+      runtimePersistResult.style.color = '';
+      runtimePersistResult.style.fontWeight = '';
+    }
+  }
+
   async function syncRuntimeSettingsFromServer() {
     try {
       const resp = await fetch('/settings/runtime');
@@ -442,7 +455,7 @@ _SCHEDULE_RUNTIME_SCRIPT = r"""
   runtimeForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     runtimeSaveBtn.disabled = true;
-    runtimePersistResult.textContent = '保存中...';
+    applyRuntimePersistFeedback('保存中...', 'info');
     const payload = {};
     for (const el of runtimeForm.querySelectorAll('input[name]')) {
       const raw = String(el.value || '').trim();
@@ -453,7 +466,7 @@ _SCHEDULE_RUNTIME_SCRIPT = r"""
       }
     }
     if (Object.keys(payload).length === 0) {
-      runtimePersistResult.textContent = '没有需要更新的字段（仅提交已填写的数字）。';
+      applyRuntimePersistFeedback('没有需要更新的字段（仅提交已填写的数字）。', 'info');
       runtimeSaveBtn.disabled = false;
       return;
     }
@@ -463,15 +476,26 @@ _SCHEDULE_RUNTIME_SCRIPT = r"""
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify(payload),
       });
-      const data = await resp.json();
-      runtimePersistResult.textContent = JSON.stringify(data, null, 2);
+      let data = {};
+      try {
+        data = await resp.json();
+      } catch (_e) {
+        applyRuntimePersistFeedback('保存失败：无法解析服务端响应（HTTP ' + resp.status + '）', 'error');
+        return;
+      }
+      if (!resp.ok || data.ok === false) {
+        const err = data && data.error ? String(data.error) : ('HTTP ' + resp.status);
+        applyRuntimePersistFeedback('保存失败：' + err + '\\n' + JSON.stringify(data || {}, null, 2), 'error');
+        return;
+      }
+      applyRuntimePersistFeedback('保存成功。\\n' + JSON.stringify(data, null, 2), 'success');
       clearFormDirty(runtimeForm);
       for (const el of runtimeForm.querySelectorAll('input[name]')) {
         el.value = '';
       }
       await syncRuntimeSettingsFromServer();
     } catch (error) {
-      runtimePersistResult.textContent = String(error);
+      applyRuntimePersistFeedback('保存失败：' + String(error), 'error');
     } finally {
       runtimeSaveBtn.disabled = false;
     }
@@ -543,7 +567,8 @@ def render_schedule_ui_html(
 
   <div class="field-note">当前 scrollMode：<span id="scrollModeCurrent">—</span></div>
 
-  <div class="action-row" style="margin-top:18px">
+  <div class="action-row" style="margin-top:18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+    <button type="button" class="secondary" id="btnSaveSchedule" style="display:none">保存配置</button>
     <button type="button" id="btnStart" disabled>启动</button>
     <button type="button" class="secondary" id="btnStop">停止定时</button>
   </div>
@@ -552,6 +577,7 @@ def render_schedule_ui_html(
     <div style="font-size:.9rem;color:#6e6e73;margin-bottom:10px">测试功能：</div>
     <button type="button" id="btnRunNow" disabled style="width:100%;background:rgba(15,23,42,.04);border:1px solid rgba(15,23,42,.1);color:#6e6e73;padding:10px;border-radius:10px;font-size:.94rem;cursor:pointer">立即执行一次（测试）</button>
   </div>
+  <div id="scheduleActionStatus" role="status" aria-live="polite" style="margin-top:14px;padding:10px 12px;border-radius:10px;font-size:.95rem;font-weight:600;min-height:1.2em;background:rgba(15,23,42,.03);border:1px solid rgba(15,23,42,.06);color:#6e6e73"></div>
 </section>
 
 <section class="panel" style="margin-top:18px">
@@ -564,12 +590,23 @@ __RUNTIME_SECTION__
 <script>
 __RUNTIME_SCRIPT__
 const btnRunNow = document.getElementById('btnRunNow');
+const btnSaveSchedule = document.getElementById('btnSaveSchedule');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
 const SCROLL_MODE_KEY = 'x-agent-run-sequence-scroll-mode';
 let currentScheduleStatus = null;
 let nextRunAtMs = 0;
 let scheduleDraftTouched = false;
+
+function setScheduleActionStatus(message, kind) {
+  const el = document.getElementById('scheduleActionStatus');
+  if (!el) return;
+  el.textContent = message || '';
+  if (kind === 'success') el.style.color = '#14804A';
+  else if (kind === 'error') el.style.color = '#b42318';
+  else if (kind === 'info') el.style.color = '#0969da';
+  else el.style.color = '#6e6e73';
+}
 function formatLocalIso(iso) {
   if (!iso) return '—';
   try {
@@ -696,16 +733,27 @@ function getAppliedScheduleBody(status) {
 function refreshActionButtons() {
     const connected = !!(currentScheduleStatus && currentScheduleStatus.agent && currentScheduleStatus.agent.connected);
     const running = !!(currentScheduleStatus && currentScheduleStatus.running);
+    if (btnSaveSchedule) {
+        btnSaveSchedule.style.display = 'none';
+        btnSaveSchedule.disabled = true;
+    }
     btnStop.style.display = running ? '' : 'none';
-    if (!connected) {
-        btnStart.textContent = running ? '更新设置' : '启动';
-        btnStart.disabled = true;
+    if (!running) {
+        const currentBody = collectScheduleBody();
+        const appliedBody = getAppliedScheduleBody(currentScheduleStatus);
+        const dirty = !!(appliedBody && stableStringify(currentBody) !== stableStringify(appliedBody));
+        if (btnSaveSchedule) {
+            btnSaveSchedule.style.display = dirty ? '' : 'none';
+            btnSaveSchedule.disabled = !dirty;
+        }
+        btnStart.textContent = '启动';
+        btnStart.disabled = !connected;
         btnStop.disabled = true;
         return;
     }
-    if (!running) {
-        btnStart.textContent = '启动';
-        btnStart.disabled = false;
+    if (!connected) {
+        btnStart.textContent = '更新设置';
+        btnStart.disabled = true;
         btnStop.disabled = true;
         return;
     }
@@ -789,6 +837,7 @@ async function refreshStatus() {
         renderScheduleCountdown();
   } catch (e) {
     document.getElementById('log').textContent = '状态请求失败: ' + e;
+    setScheduleActionStatus('状态刷新失败：' + e, 'error');
   }
 }
 
@@ -805,18 +854,36 @@ function collectRunBody() {
   return body;
 }
 
+/** 与后端一致：已应用调度参数为底，表单非空字段覆盖（立即测试无需手抄 templateBody） */
+function collectRunNowBody() {
+  const applied = getAppliedScheduleBody(currentScheduleStatus) || {};
+  const draft = collectRunBody();
+  const merged = Object.assign({}, applied, draft);
+  delete merged.intervalSec;
+  delete merged.immediateFirstRun;
+  return merged;
+}
+
 btnRunNow.addEventListener('click', async () => {
-  const body = collectRunBody();
+  const body = collectRunNowBody();
+  setScheduleActionStatus('正在提交立即执行…', 'info');
   try {
     const r = await fetch('/run-sequence/now', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     });
-    const j = await r.json();
+    let j = {};
+    try { j = await r.json(); } catch (_e) { j = {}; }
+    if (!r.ok || j.ok === false) {
+      setScheduleActionStatus('立即执行失败：' + (j.error || ('HTTP ' + r.status)), 'error');
+    } else {
+      setScheduleActionStatus('立即执行成功：已触发 run-sequence。', 'success');
+    }
     document.getElementById('log').textContent = (r.ok ? '' : ('HTTP ' + r.status + String.fromCharCode(10))) + JSON.stringify(j, null, 2);
   } catch (e) {
     document.getElementById('log').textContent = '立即执行失败: ' + e;
+    setScheduleActionStatus('立即执行失败：' + e, 'error');
   }
   refreshStatus();
 });
@@ -827,23 +894,29 @@ btnStart.addEventListener('click', async () => {
   localStorage.setItem(SCROLL_MODE_KEY, body.scrollMode);
   if (running) {
     // 定时器运行中：热更新参数，不重置倒计时
+    setScheduleActionStatus('正在更新定时参数…', 'info');
     try {
       const r = await fetch('/schedule/run-sequence/params', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-      const j = await r.json();
-      if (r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch (_e) { j = {}; }
+      if (r.ok && j.ok !== false) {
         resetScheduleDraftTouched();
         ['intervalMin','rounds','scrollLines','scrollTickPx'].forEach(function(id){
           const el = document.getElementById(id); if (el) el.value = '';
         });
         const immEl = document.getElementById('immediate'); if (immEl) immEl.checked = false;
+        setScheduleActionStatus('保存成功：定时任务参数已更新。', 'success');
+      } else {
+        setScheduleActionStatus('保存失败：' + (j.error || ('HTTP ' + r.status)), 'error');
       }
       document.getElementById('log').textContent = (r.ok ? '' : ('HTTP ' + r.status + String.fromCharCode(10))) + JSON.stringify(j, null, 2);
     } catch (e) {
       document.getElementById('log').textContent = '更新参数失败: ' + e;
+      setScheduleActionStatus('更新失败：' + e, 'error');
     }
   } else {
     // 定时器未运行：正常启动
@@ -851,36 +924,85 @@ btnStart.addEventListener('click', async () => {
     if (!min || min < 1) { alert('间隔至少 1 分钟'); return; }
     const intervalSec = Math.round(min * 60);
     if (intervalSec < 60 || intervalSec > 86400) { alert('间隔换算后须在 60～86400 秒'); return; }
+    setScheduleActionStatus('正在启动定时任务…', 'info');
     try {
       const r = await fetch('/schedule/run-sequence/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-      const j = await r.json();
-      if (r.ok) {
+      let j = {};
+      try { j = await r.json(); } catch (_e) { j = {}; }
+      if (r.ok && j.ok !== false) {
         resetScheduleDraftTouched();
         ['intervalMin','rounds','scrollLines','scrollTickPx'].forEach(function(id){
           const el = document.getElementById(id); if (el) el.value = '';
         });
         const immEl = document.getElementById('immediate'); if (immEl) immEl.checked = false;
+        setScheduleActionStatus('保存成功：定时任务已启动。', 'success');
+      } else {
+        setScheduleActionStatus('启动失败：' + (j.error || ('HTTP ' + r.status)), 'error');
       }
       document.getElementById('log').textContent = (r.ok ? '' : ('HTTP ' + r.status + String.fromCharCode(10))) + JSON.stringify(j, null, 2);
     } catch (e) {
       document.getElementById('log').textContent = '启动失败: ' + e;
+      setScheduleActionStatus('启动失败：' + e, 'error');
     }
   }
   refreshStatus();
 });
 
+if (btnSaveSchedule) {
+  btnSaveSchedule.addEventListener('click', async () => {
+    const min = resolveIntervalMinutes();
+    if (!min || min < 1) { alert('间隔至少 1 分钟'); return; }
+    const intervalSec = Math.round(min * 60);
+    if (intervalSec < 60 || intervalSec > 86400) { alert('间隔换算后须在 60～86400 秒'); return; }
+    const body = collectScheduleBody();
+    setScheduleActionStatus('正在保存定时配置…', 'info');
+    try {
+      const r = await fetch('/schedule/run-sequence/params', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      let j = {};
+      try { j = await r.json(); } catch (_e) { j = {}; }
+      if (r.ok && j.ok !== false) {
+        resetScheduleDraftTouched();
+        ['intervalMin','rounds','scrollLines','scrollTickPx'].forEach(function(id){
+          const el = document.getElementById(id); if (el) el.value = '';
+        });
+        const immEl = document.getElementById('immediate'); if (immEl) immEl.checked = false;
+        setScheduleActionStatus('保存成功：配置已写入（未启动定时）。', 'success');
+      } else {
+        setScheduleActionStatus('保存失败：' + (j.error || ('HTTP ' + r.status)), 'error');
+      }
+      document.getElementById('log').textContent = (r.ok ? '' : ('HTTP ' + r.status + String.fromCharCode(10))) + JSON.stringify(j, null, 2);
+    } catch (e) {
+      document.getElementById('log').textContent = '保存配置失败: ' + e;
+      setScheduleActionStatus('保存失败：' + e, 'error');
+    }
+    refreshStatus();
+  });
+}
+
 btnStop.addEventListener('click', async () => {
+  setScheduleActionStatus('正在停止定时任务…', 'info');
   try {
     const r = await fetch('/schedule/run-sequence/stop', { method: 'POST' });
-    const j = await r.json();
-    if (r.ok) resetScheduleDraftTouched();
+    let j = {};
+    try { j = await r.json(); } catch (_e) { j = {}; }
+    if (r.ok && j.ok !== false) {
+      resetScheduleDraftTouched();
+      setScheduleActionStatus('保存成功：定时任务已停止。', 'success');
+    } else {
+      setScheduleActionStatus('停止失败：' + (j.error || ('HTTP ' + r.status)), 'error');
+    }
     document.getElementById('log').textContent = JSON.stringify(j, null, 2);
   } catch (e) {
     document.getElementById('log').textContent = '停止失败: ' + e;
+    setScheduleActionStatus('停止失败：' + e, 'error');
   }
   refreshStatus();
 });
@@ -935,7 +1057,6 @@ setInterval(refreshStatus, 2000);
 def render_settings_html(
     *,
     nav_html: str,
-    llm_rows: List[Dict[str, str]],
     telegram_rows: List[Dict[str, str]],
     server_rows: List[Dict[str, str]],
 ) -> str:
@@ -943,26 +1064,21 @@ def render_settings_html(
         fragments: List[str] = []
         for item in rows:
             configured_text = "已配置" if item.get("configured") == "1" else "未配置"
-            fragments.append(
+            field_id = html.escape(prefix + "-" + item["key"], quote=True)
+            name_attr = html.escape(item["key"], quote=True)
+            sens_attr = html.escape(item.get("sensitive") or "0", quote=True)
+            input_type = item.get("inputType") or "text"
+            head = (
                 '<div class="setting-row">'
-                + '<div class="field compact">'
-                + '<label for="'
-                + html.escape(prefix + "-" + item["key"], quote=True)
+                '<div class="field compact">'
+                '<label for="'
+                + field_id
                 + '">'
                 + html.escape(item["label"], quote=True)
                 + '</label>'
-                + '<input id="'
-                + html.escape(prefix + "-" + item["key"], quote=True)
-                + '" name="'
-                + html.escape(item["key"], quote=True)
-                + '" type="'
-                + html.escape(item.get("inputType") or "text", quote=True)
-                + '" value="'
-                + html.escape(item.get("value") or "", quote=True)
-                + '" data-sensitive="'
-                + html.escape(item.get("sensitive") or "0", quote=True)
-                + '" autocomplete="off" />'
-                + '<div class="meta">当前状态：'
+            )
+            tail = (
+                '<div class="meta">当前状态：'
                 + configured_text
                 + '</div>'
                 + '<div class="field-note">'
@@ -971,6 +1087,35 @@ def render_settings_html(
                 + '</div>'
                 + '</div>'
             )
+            if input_type == "textarea":
+                inner = html.escape(item.get("value") or "", quote=False)
+                control = (
+                    '<textarea id="'
+                    + field_id
+                    + '" name="'
+                    + name_attr
+                    + '" rows="10" style="width:100%;font-family:ui-monospace,SFMono-Regular,monospace;font-size:.82rem" '
+                    + 'data-sensitive="'
+                    + sens_attr
+                    + '" autocomplete="off" spellcheck="false">'
+                    + inner
+                    + '</textarea>'
+                )
+            else:
+                control = (
+                    '<input id="'
+                    + field_id
+                    + '" name="'
+                    + name_attr
+                    + '" type="'
+                    + html.escape(input_type, quote=True)
+                    + '" value="'
+                    + html.escape(item.get("value") or "", quote=True)
+                    + '" data-sensitive="'
+                    + sens_attr
+                    + '" autocomplete="off" />'
+                )
+            fragments.append(head + control + tail)
         return "".join(fragments)
 
     body_html = (
@@ -992,9 +1137,31 @@ def render_settings_html(
         + '<div id="settings-panel-llm" role="tabpanel" class="settings-tab-panel" '
         + 'aria-labelledby="settings-tab-llm">'
         + '<section class="panel"><div class="panel-head"><div><h2>LLM 大模型配置</h2>'
-        + '<p class="panel-copy">敏感字段仅展示马赛克，前端不会收到明文。</p></div></div><form id="llmSettingsForm"><div class="grid-2">'
-        + _render_integration_rows(llm_rows, "llm")
-        + '</div><div class="action-row" style="margin-top:18px"><button type="submit" id="llmSaveBtn">保存 LLM 配置</button></div></form></section>'
+        + '<div id="oaCatalogSection" style="margin-bottom:22px;padding-bottom:20px;border-bottom:1px solid rgba(15,23,42,.08)">'
+        + '<div class="field compact"><strong>当前使用模型</strong><div id="oaCurrentModel" class="field-note" style="margin-top:6px;font-size:1rem;color:var(--text)">加载中…</div></div>'
+        + '<div class="field compact" style="margin-top:14px"><label for="oaModelSelect">切换为其他已保存模型</label>'
+        + '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:6px">'
+        + '<select id="oaModelSelect" style="min-width:min(100%,320px);flex:1;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid rgba(15,23,42,.12)"></select>'
+        + '<button type="button" class="btn secondary" id="oaBtnSwitchModel">切换</button></div></div>'
+        + '<div class="action-row" style="margin-top:14px"><button type="button" class="btn" id="oaBtnAddGateway">增加模型（网关）</button></div>'
+        + '<div id="oaCatalogCards" class="oa-catalog-cards" style="margin-top:14px;display:flex;flex-direction:column;gap:12px"></div>'
+        + '</div>'
+        + '<div id="oaModal" class="oa-modal" style="display:none" aria-hidden="true">'
+        + '<div class="oa-modal-backdrop" id="oaModalBackdrop"></div>'
+        + '<div class="oa-modal-panel" role="dialog" aria-modal="true" aria-labelledby="oaModalTitle">'
+        + '<div class="oa-modal-head"><h3 id="oaModalTitle" style="margin:0;font-size:1.1rem">添加 OpenAI 兼容网关</h3>'
+        + '<button type="button" class="oa-modal-close" id="oaModalClose" aria-label="关闭">×</button></div>'
+        + '<div class="oa-modal-body">'
+        + '<div class="field compact"><label for="oaInBase">Base URL</label>'
+        + '<input id="oaInBase" type="text" autocomplete="off" placeholder="https://api.openai.com/v1" />'
+        + '<div class="field-note">建议含 <code>/v1</code>；保存时会规范为不含尾部 <code>/v1</code> 的根地址以匹配本服务请求路径。</div></div>'
+        + '<div class="field compact" style="margin-top:12px"><label for="oaInKey">API Key</label>'
+        + '<input id="oaInKey" type="password" autocomplete="new-password" /></div>'
+        + '<div id="oaModalErr" class="field-note" style="margin-top:10px;color:#b42318;display:none"></div>'
+        + '<div class="action-row" style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end">'
+        + '<button type="button" class="btn secondary" id="oaModalCancel">取消</button>'
+        + '<button type="button" class="btn" id="oaModalSubmit">添加并拉取模型列表</button></div></div></div></div>'
+        + '</section>'
         + "</div>"
         + '<div id="settings-panel-telegram" role="tabpanel" class="settings-tab-panel" hidden '
         + 'aria-labelledby="settings-tab-telegram">'
@@ -1057,10 +1224,8 @@ def render_settings_html(
     )
 
     script_html = """<script>
-const llmForm = document.getElementById('llmSettingsForm');
 const telegramForm = document.getElementById('telegramSettingsForm');
 const serverForm = document.getElementById('serverSettingsForm');
-const llmSaveBtn = document.getElementById('llmSaveBtn');
 const telegramSaveBtn = document.getElementById('telegramSaveBtn');
 const serverSaveBtn = document.getElementById('serverSaveBtn');
 const result = document.getElementById('result');
@@ -1142,7 +1307,7 @@ function isUserEditing(el) {
 }
 
 function markFormDirtyOnInput(form) {
-  for (const el of form.querySelectorAll('input[name]')) {
+  for (const el of form.querySelectorAll('input[name], textarea[name], select[name]')) {
     el.addEventListener('input', () => {
       el.dataset.dirty = '1';
     });
@@ -1150,7 +1315,7 @@ function markFormDirtyOnInput(form) {
 }
 
 function clearFormDirty(form) {
-  for (const el of form.querySelectorAll('input[name]')) {
+  for (const el of form.querySelectorAll('input[name], textarea[name], select[name]')) {
     delete el.dataset.dirty;
   }
 }
@@ -1158,7 +1323,7 @@ function clearFormDirty(form) {
 function applyIntegrationSettingsToForm(form, settings, options = {}) {
   const allowInputSync = Boolean(options.allowInputSync);
   for (const [key, info] of Object.entries(settings || {})) {
-    const el = form.querySelector(`input[name="${key}"]`);
+    const el = form.querySelector('[name="' + key + '"]');
     if (!el) continue;
     const value = String((info && info.value) || '');
     if (allowInputSync && !isUserEditing(el) && el.value !== value) {
@@ -1171,6 +1336,22 @@ function applyIntegrationSettingsToForm(form, settings, options = {}) {
   }
 }
 
+function showIntegrationResult(message, kind) {
+  if (!result) return;
+  result.textContent = message;
+  if (kind === 'error') {
+    result.style.color = '#b42318';
+    result.style.fontWeight = '600';
+  } else if (kind === 'success') {
+    result.style.color = '#14804A';
+    result.style.fontWeight = '600';
+  } else {
+    result.style.color = '';
+    result.style.fontWeight = '';
+  }
+  result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 async function syncIntegrationSettingsFromServer(options = {}) {
   const allowInputSync = Boolean(options.allowInputSync);
   try {
@@ -1178,24 +1359,293 @@ async function syncIntegrationSettingsFromServer(options = {}) {
     if (!resp.ok) return;
     const data = await resp.json();
     if (!data || !data.settings) return;
-    applyIntegrationSettingsToForm(llmForm, data.settings, {allowInputSync});
     applyIntegrationSettingsToForm(telegramForm, data.settings, {allowInputSync});
     if (serverForm) applyIntegrationSettingsToForm(serverForm, data.settings, {allowInputSync});
+    hydrateOpenAiCatalogUi(data);
   } catch (error) {}
 }
 
+function hydrateOpenAiCatalogUi(data) {
+  if (!data) return;
+  const active = data.openaiActive || {};
+  const items = (data.openaiCatalog && data.openaiCatalog.items) ? data.openaiCatalog.items : [];
+  const cur = document.getElementById('oaCurrentModel');
+  if (cur) {
+    if (active.configured && active.model) {
+      cur.textContent = active.model + '（网关：' + (active.baseURL || '') + '）';
+    } else {
+      cur.textContent = '尚未配置或未选择模型';
+    }
+  }
+  const sel = document.getElementById('oaModelSelect');
+  if (sel) {
+    sel.innerHTML = '';
+    const ph = document.createElement('option');
+    ph.value = '';
+    ph.textContent = '请选择…';
+    sel.appendChild(ph);
+    items.forEach(function (it) {
+      const models = Array.isArray(it.models) ? it.models : [];
+      models.forEach(function (m) {
+        const opt = document.createElement('option');
+        opt.value = JSON.stringify({ providerId: it.id, model: m });
+        opt.textContent = m + ' — ' + String(it.baseURL || '');
+        sel.appendChild(opt);
+      });
+    });
+    const pid = active.providerId || '';
+    const mdl = active.model || '';
+    for (let i = 0; i < sel.options.length; i++) {
+      const v = sel.options[i].value;
+      if (!v) continue;
+      try {
+        const o = JSON.parse(v);
+        if (o && o.providerId === pid && o.model === mdl) {
+          sel.selectedIndex = i;
+          break;
+        }
+      } catch (e) {}
+    }
+  }
+  renderOaCatalogCards(items, active);
+}
+
+function renderOaCatalogCards(items, active) {
+  const host = document.getElementById('oaCatalogCards');
+  if (!host) return;
+  host.innerHTML = '';
+  if (!items.length) {
+    host.innerHTML = '<p class="field-note" style="margin:0">暂无已保存网关，请点击「增加模型（网关）」。</p>';
+    return;
+  }
+  items.forEach(function (it) {
+    const models = Array.isArray(it.models) ? it.models : [];
+    const isActive = active && active.providerId === it.id && active.model;
+    const card = document.createElement('div');
+    card.className = 'oa-card';
+    card.style.cssText = 'border:1px solid rgba(15,23,42,.1);border-radius:14px;padding:14px 16px;background:rgba(255,255,255,.85)';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px';
+    const left = document.createElement('div');
+    left.innerHTML = '<strong style="font-size:.95rem">网关</strong>' + (isActive ? '<span style="font-size:.78rem;color:#14804A;font-weight:700;margin-left:8px">当前使用</span>' : '');
+    const btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap';
+    const b1 = document.createElement('button');
+    b1.type = 'button';
+    b1.className = 'btn secondary oa-refresh';
+    b1.setAttribute('data-id', it.id);
+    b1.textContent = '刷新模型';
+    const b2 = document.createElement('button');
+    b2.type = 'button';
+    b2.className = 'btn secondary oa-del';
+    b2.setAttribute('data-id', it.id);
+    b2.style.color = '#b42318';
+    b2.textContent = '删除';
+    btns.appendChild(b1);
+    btns.appendChild(b2);
+    head.appendChild(left);
+    head.appendChild(btns);
+    const url = document.createElement('div');
+    url.className = 'field-note';
+    url.style.cssText = 'margin-top:8px;word-break:break-all';
+    url.textContent = String(it.baseURL || '');
+    const lab = document.createElement('div');
+    lab.style.cssText = 'margin-top:10px;font-size:.88rem;color:#444';
+    lab.innerHTML = '<strong>模型</strong>';
+    const ul = document.createElement('ul');
+    ul.style.cssText = 'margin:6px 0 0;padding-left:1.2rem;display:flex;flex-wrap:wrap;gap:16px';
+    if (models.length) {
+      models.forEach(function (m) {
+        const li = document.createElement('li');
+        li.style.cssText = 'margin:2px 0;font-family:ui-monospace,monospace;font-size:.85rem';
+        li.textContent = String(m);
+        ul.appendChild(li);
+      });
+    } else {
+      const li = document.createElement('li');
+      li.className = 'field-note';
+      li.style.listStyle = 'none';
+      li.textContent = '暂无模型列表，请刷新。';
+      ul.appendChild(li);
+    }
+    card.appendChild(head);
+    card.appendChild(url);
+    card.appendChild(lab);
+    card.appendChild(ul);
+    host.appendChild(card);
+  });
+}
+
+function oaShowModalErr(msg) {
+  const el = document.getElementById('oaModalErr');
+  if (!el) return;
+  if (msg) {
+    el.textContent = msg;
+    el.style.display = 'block';
+  } else {
+    el.textContent = '';
+    el.style.display = 'none';
+  }
+}
+
+function oaOpenModal() {
+  const m = document.getElementById('oaModal');
+  if (!m) return;
+  oaShowModalErr('');
+  const b = document.getElementById('oaInBase');
+  const k = document.getElementById('oaInKey');
+  if (b) b.value = '';
+  if (k) k.value = '';
+  m.style.display = 'flex';
+  m.setAttribute('aria-hidden', 'false');
+}
+
+function oaCloseModal() {
+  const m = document.getElementById('oaModal');
+  if (!m) return;
+  m.style.display = 'none';
+  m.setAttribute('aria-hidden', 'true');
+}
+
+(function initOpenAiCatalogUi() {
+  const btnAdd = document.getElementById('oaBtnAddGateway');
+  const btnSw = document.getElementById('oaBtnSwitchModel');
+  const bd = document.getElementById('oaModalBackdrop');
+  const bc = document.getElementById('oaModalCancel');
+  const bx = document.getElementById('oaModalClose');
+  const bs = document.getElementById('oaModalSubmit');
+  const cards = document.getElementById('oaCatalogCards');
+  if (btnAdd) btnAdd.addEventListener('click', () => oaOpenModal());
+  if (bd) bd.addEventListener('click', oaCloseModal);
+  if (bc) bc.addEventListener('click', oaCloseModal);
+  if (bx) bx.addEventListener('click', oaCloseModal);
+  if (bs) {
+    bs.addEventListener('click', async () => {
+      oaShowModalErr('');
+      const baseEl = document.getElementById('oaInBase');
+      const keyEl = document.getElementById('oaInKey');
+      const baseurl = baseEl ? String(baseEl.value || '').trim() : '';
+      const key = keyEl ? String(keyEl.value || '').trim() : '';
+      if (!baseurl || !key) {
+        oaShowModalErr('请填写 Base URL 与 API Key');
+        return;
+      }
+      bs.disabled = true;
+      try {
+        const resp = await fetch('/settings/integrations/openai/catalog', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ baseurl: baseurl, key: key }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) {
+          oaShowModalErr(data.error || ('HTTP ' + resp.status));
+          return;
+        }
+        oaCloseModal();
+        showIntegrationResult('已添加网关并拉取模型列表。', 'success');
+        await syncIntegrationSettingsFromServer({ allowInputSync: true });
+      } catch (e) {
+        oaShowModalErr(String(e));
+      } finally {
+        bs.disabled = false;
+      }
+    });
+  }
+  if (btnSw) {
+    btnSw.addEventListener('click', async () => {
+      const sel = document.getElementById('oaModelSelect');
+      if (!sel || !sel.value) {
+        showIntegrationResult('请先在列表中选择一项模型。', 'error');
+        return;
+      }
+      let body;
+      try {
+        body = JSON.parse(sel.value);
+      } catch (e) {
+        showIntegrationResult('选项解析失败', 'error');
+        return;
+      }
+      btnSw.disabled = true;
+      try {
+        const resp = await fetch('/settings/integrations/openai/active', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ providerId: body.providerId, model: body.model }),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) {
+          showIntegrationResult('切换失败：' + (data.error || ('HTTP ' + resp.status)), 'error');
+          return;
+        }
+        showIntegrationResult('已切换当前使用模型。', 'success');
+        await syncIntegrationSettingsFromServer({ allowInputSync: true });
+      } catch (e) {
+        showIntegrationResult(String(e), 'error');
+      } finally {
+        btnSw.disabled = false;
+      }
+    });
+  }
+  if (cards) {
+    cards.addEventListener('click', async (e) => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const rid = t.closest('.oa-refresh');
+      const del = t.closest('.oa-del');
+      if (rid) {
+        const id = rid.getAttribute('data-id');
+        if (!id) return;
+        rid.disabled = true;
+        try {
+          const resp = await fetch('/settings/integrations/openai/catalog/' + encodeURIComponent(id) + '/refresh-models', { method: 'POST' });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || data.ok === false) {
+            showIntegrationResult('刷新失败：' + (data.error || ('HTTP ' + resp.status)), 'error');
+            return;
+          }
+          showIntegrationResult('模型列表已更新。', 'success');
+          await syncIntegrationSettingsFromServer({ allowInputSync: true });
+        } catch (err) {
+          showIntegrationResult(String(err), 'error');
+        } finally {
+          rid.disabled = false;
+        }
+      } else if (del) {
+        const id = del.getAttribute('data-id');
+        if (!id || !window.confirm('确定删除该网关配置？')) return;
+        del.disabled = true;
+        try {
+          const resp = await fetch('/settings/integrations/openai/catalog/' + encodeURIComponent(id), { method: 'DELETE' });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || data.ok === false) {
+            showIntegrationResult('删除失败：' + (data.error || ('HTTP ' + resp.status)), 'error');
+            return;
+          }
+          showIntegrationResult('已删除。', 'success');
+          await syncIntegrationSettingsFromServer({ allowInputSync: true });
+        } catch (err) {
+          showIntegrationResult(String(err), 'error');
+        } finally {
+          del.disabled = false;
+        }
+      }
+    });
+  }
+})();
+
 async function submitIntegrationForm(form, saveBtn, title) {
   saveBtn.disabled = true;
-  result.textContent = '保存' + title + '中...';
+  showIntegrationResult('保存' + title + '中...', 'info');
   const payload = {};
-  for (const el of form.querySelectorAll('input[name]')) {
+  for (const el of form.querySelectorAll('input[name], textarea[name], select[name]')) {
     const value = String(el.value || '').trim();
     if (!value) continue;
     if (el.dataset.sensitive === '1' && value === '***') continue;
     payload[el.name] = value;
   }
   if (Object.keys(payload).length === 0) {
-    result.textContent = '没有需要更新的' + title + '字段。';
+    showIntegrationResult('没有需要更新的' + title + '字段。', 'info');
     saveBtn.disabled = false;
     return;
   }
@@ -1205,25 +1655,30 @@ async function submitIntegrationForm(form, saveBtn, title) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload),
     });
-    const data = await resp.json();
-    result.textContent = JSON.stringify(data, null, 2);
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch (_parseErr) {
+      showIntegrationResult('保存失败：无法解析服务端响应（HTTP ' + resp.status + '）', 'error');
+      return;
+    }
+    if (!resp.ok || data.ok === false) {
+      const err = data && data.error ? String(data.error) : ('HTTP ' + resp.status);
+      showIntegrationResult('保存失败：' + err + '\\n' + JSON.stringify(data || {}, null, 2), 'error');
+      return;
+    }
+    showIntegrationResult('保存成功。\\n' + JSON.stringify(data, null, 2), 'success');
     clearFormDirty(form);
     if (data && data.current) {
       applyIntegrationSettingsToForm(form, data.current, {allowInputSync: true});
-    } else {
-      await syncIntegrationSettingsFromServer({allowInputSync: true});
     }
+    await syncIntegrationSettingsFromServer({allowInputSync: true});
   } catch (error) {
-    result.textContent = String(error);
+    showIntegrationResult(String(error), 'error');
   } finally {
     saveBtn.disabled = false;
   }
 }
-
-llmForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  await submitIntegrationForm(llmForm, llmSaveBtn, 'LLM 配置');
-});
 
 telegramForm.addEventListener('submit', async (event) => {
   event.preventDefault();
@@ -1235,7 +1690,6 @@ serverForm?.addEventListener('submit', async (event) => {
   await submitIntegrationForm(serverForm, serverSaveBtn, '服务配置');
 });
 
-markFormDirtyOnInput(llmForm);
 markFormDirtyOnInput(telegramForm);
 if (serverForm) markFormDirtyOnInput(serverForm);
 
@@ -1339,8 +1793,10 @@ syncIntegrationSettingsFromServer();
       rebuildSelect();
       fillFormFromProfile();
       apFb.textContent = '';
+      apFb.style.color = '';
     } catch (e) {
       apFb.textContent = String(e);
+      apFb.style.color = '#b42318';
     }
   }
 
@@ -1355,6 +1811,7 @@ syncIntegrationSettingsFromServer();
     const btn = document.getElementById('apBtnSave');
     btn.disabled = true;
     apFb.textContent = '保存中...';
+    apFb.style.color = '#6e6e73';
     try {
       const resp = await fetch('/settings/analysis-prompt', {
         method: 'POST',
@@ -1362,20 +1819,28 @@ syncIntegrationSettingsFromServer();
         body: JSON.stringify({ pack: apPack }),
       });
       const data = await resp.json();
+      if (!resp.ok) {
+        apFb.textContent = '保存失败（HTTP ' + resp.status + '）：' + String((data && data.error) || JSON.stringify(data));
+        apFb.style.color = '#b42318';
+        return;
+      }
       if (!data.ok) {
         const err = (data.errors || []).join('\\n') || data.error || '保存失败';
         apFb.textContent = err;
+        apFb.style.color = '#b42318';
         return;
       }
       apPack = deepClone(data.pack);
       apFb.textContent = (data.warnings && data.warnings.length)
-        ? '已保存。警告：\\n' + data.warnings.join('\\n')
-        : '已保存。';
+        ? ('保存成功。警告：\\n' + data.warnings.join('\\n'))
+        : '保存成功。';
+      apFb.style.color = '#14804A';
       rebuildSelect();
       fillFormFromProfile();
       result.textContent = JSON.stringify(data, null, 2);
     } catch (e) {
-      apFb.textContent = String(e);
+      apFb.textContent = '保存失败：' + String(e);
+      apFb.style.color = '#b42318';
     } finally {
       btn.disabled = false;
     }
@@ -1388,6 +1853,7 @@ syncIntegrationSettingsFromServer();
     rebuildSelect();
     fillFormFromProfile();
     apFb.textContent = '已载入出厂模板到编辑器，如需持久化请点击保存。';
+    apFb.style.color = '#6e6e73';
   });
 
   document.getElementById('apBtnAdd')?.addEventListener('click', () => {
@@ -1401,11 +1867,13 @@ syncIntegrationSettingsFromServer();
     rebuildSelect();
     fillFormFromProfile();
     apFb.textContent = '已新增 profile，请修改 id / 匹配规则后保存。';
+    apFb.style.color = '#6e6e73';
   });
 
   document.getElementById('apBtnRemove')?.addEventListener('click', () => {
     if (!apPack || apPack.profiles.length <= 1) {
       apFb.textContent = '至少保留一个 profile。';
+      apFb.style.color = '#b42318';
       return;
     }
     writeFormToProfile();
@@ -1417,6 +1885,7 @@ syncIntegrationSettingsFromServer();
     rebuildSelect();
     fillFormFromProfile();
     apFb.textContent = '已删除当前 profile（未保存则服务端不变）。';
+    apFb.style.color = '#6e6e73';
   });
 
   document.getElementById('apBtnPreview')?.addEventListener('click', async () => {
@@ -1424,6 +1893,7 @@ syncIntegrationSettingsFromServer();
     const p = apCurrent();
     if (!p) return;
     apFb.textContent = '生成预览...';
+    apFb.style.color = '#6e6e73';
     try {
       const resp = await fetch('/settings/analysis-prompt/preview', {
         method: 'POST',
@@ -1437,16 +1907,24 @@ syncIntegrationSettingsFromServer();
         }),
       });
       const data = await resp.json();
+      if (!resp.ok) {
+        apFb.textContent = '预览失败（HTTP ' + resp.status + '）：' + String((data && data.error) || JSON.stringify(data));
+        apFb.style.color = '#b42318';
+        return;
+      }
       if (!data.ok) {
         apFb.textContent = (data.errors || []).join('\\n') || data.error || '预览失败';
+        apFb.style.color = '#b42318';
         return;
       }
       apFb.textContent = (data.warnings && data.warnings.length)
-        ? ('预览完成（sample=' + (data.sampleUsed || '') + '）。警告：\\n' + data.warnings.join('\\n'))
-        : ('预览完成（sample=' + (data.sampleUsed || '') + '）。');
+        ? ('预览成功（sample=' + (data.sampleUsed || '') + '）。警告：\\n' + data.warnings.join('\\n'))
+        : ('预览成功（sample=' + (data.sampleUsed || '') + '）。');
+      apFb.style.color = '#14804A';
       apPrev.textContent = data.renderedUserPrompt || '';
     } catch (e) {
-      apFb.textContent = String(e);
+      apFb.textContent = '预览失败：' + String(e);
+      apFb.style.color = '#b42318';
     }
   });
 
@@ -1457,6 +1935,14 @@ syncIntegrationSettingsFromServer();
     settings_extra_css = (
         ".label-current{margin-left:8px;color:#6e6e73;font-weight:500;font-size:.9em}"
         ".settings-shell{margin-top:2px}"
+        ".oa-modal{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:16px}"
+        ".oa-modal-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.45)}"
+        ".oa-modal-panel{position:relative;z-index:1;max-width:480px;width:100%;border-radius:16px;"
+        "background:#fff;border:1px solid rgba(15,23,42,.1);box-shadow:0 24px 60px rgba(15,23,42,.2)}"
+        ".oa-modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;"
+        "border-bottom:1px solid rgba(15,23,42,.08)}"
+        ".oa-modal-close{border:none;background:transparent;font-size:1.5rem;line-height:1;cursor:pointer;color:#6e6e73}"
+        ".oa-modal-body{padding:16px 18px 18px}"
         ".settings-tablist{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;padding-bottom:12px;"
         "border-bottom:1px solid rgba(15,23,42,.08)}"
         ".settings-tab{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid rgba(15,23,42,.1);"
@@ -1583,6 +2069,7 @@ def render_analysis_html(
     .modal-overlay{display:none;position:fixed;inset:0;background:rgba(0,0,0,.35);z-index:9999;align-items:center;justify-content:center}
     .modal-overlay.open{display:flex}
     .modal-box{background:#fff;border-radius:16px;padding:28px 28px 22px;width:100%;max-width:420px;box-shadow:0 8px 40px rgba(0,0,0,.18);position:relative}
+    .modal-box.modal-box-wide{max-width:640px;max-height:88vh;overflow:auto}
     .modal-box h3{margin:0 0 18px;font-size:1.1rem;font-weight:600;color:#1d1d1f}
     .modal-field{margin-bottom:16px}
     .modal-field label{display:block;font-size:.88rem;color:#6e6e73;margin-bottom:5px}
@@ -1594,8 +2081,20 @@ def render_analysis_html(
     .time-split-item span{font-size:.78rem;color:#6e6e73}
     .modal-actions{display:flex;gap:10px;justify-content:flex-end;margin-top:20px}
     .modal-close-btn{position:absolute;top:14px;right:16px;background:none;border:none;cursor:pointer;font-size:1.2rem;color:#8e8e93;line-height:1;padding:4px 6px}
-    .modal-close-btn:hover{color:#1d1d1f}
-    #strategySettingsFeedback{min-height:20px;font-size:.84rem;margin-top:10px;text-align:right}
+    .modal-overlay#xPublishModal{z-index:10050}
+    #xPublishComposer{width:100%;box-sizing:border-box;min-height:220px;padding:14px 16px;border:1px solid rgba(15,23,42,.12);border-radius:12px;font-size:.95rem;line-height:1.55;white-space:pre-wrap;resize:vertical;background:rgba(255,255,255,.96);font-family:-apple-system,BlinkMacSystemFont,'SF Pro Text','Helvetica Neue',Arial,sans-serif}
+    #xPublishComposer:focus{outline:none;border-color:rgba(9,105,218,.45);box-shadow:0 0 0 3px rgba(9,105,218,.12)}
+    .xp-composer-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:8px;flex-wrap:wrap}
+    .xp-composer-head label{font-size:.9rem;font-weight:600;color:#1d1d1f}
+    .xp-composer-hint{font-size:.78rem;color:#8e8e93;line-height:1.4}
+    .as-airdrop-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;flex-wrap:wrap}
+    .as-airdrop-head h3{margin:0;flex:1;min-width:0}
+    .btn-tiny{padding:5px 11px;font-size:.78rem;border-radius:8px;border:1px solid rgba(15,23,42,.14);background:rgba(255,255,255,.92);cursor:pointer;font-weight:600;color:#1d1d1f}
+    .btn-tiny:hover{background:#f3f4f6}
+    .x-publish-disabled{font-size:.76rem;color:#8e8e93;white-space:nowrap;padding-top:4px}
+    .x-publish-posted-stamp{display:none;margin-left:8px;padding:3px 9px;font-size:.65rem;font-weight:800;letter-spacing:.08em;color:#9a3412;border:2px solid rgba(154,52,18,.45);border-radius:4px;transform:rotate(-5deg);background:linear-gradient(180deg,rgba(255,251,235,.98),rgba(254,243,199,.92));vertical-align:middle;line-height:1.15;user-select:none;box-shadow:0 1px 0 rgba(255,255,255,.8) inset}
+    .x-publish-posted-stamp.is-on{display:inline-block}
+    .xp-modal-posted{margin-left:6px;vertical-align:middle}
 .pager-dock{position:fixed;left:0;right:0;bottom:0;z-index:40;padding:10px 16px;border-top:1px solid rgba(15,23,42,.1);background:rgba(245,245,247,.92);backdrop-filter:blur(10px)}
     .pager-dock .pager{max-width:1180px;margin:0 auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
     .pager-dock .pager-item{display:inline-flex;align-items:center;justify-content:center;padding:8px 12px;border-radius:10px;border:1px solid rgba(15,23,42,.1);background:#fff;color:#1d1d1f;font-size:.9rem;font-weight:600}
@@ -1645,7 +2144,9 @@ def render_analysis_html(
         ) if telegram_status == "sent" else ""
         created_at_local = html.escape(format_datetime_local(row["created_at"]), quote=True)
         cards.append(
-          '<section class="run analysis-run"><div class="run-head"><div class="run-head-main">'
+          '<section class="run analysis-run" data-run-id="'
+            + html.escape(str(row["id"]), quote=True)
+            + '"><div class="run-head"><div class="run-head-main">'
             + telegram_icon_html
             + '<h2>#'
             + html.escape(str(row["id"]), quote=True)
@@ -1687,7 +2188,14 @@ def render_analysis_html(
                 ["title", "category", "rationale", "urgency", "action"],
             )
             + '</div>'
-              + '<div class="analysis-section as-airdrop"><h3>空投观察</h3>'
+              + '<div class="analysis-section as-airdrop"><div class="as-airdrop-head"><h3>空投观察</h3>'
+            + (
+                '<button type="button" class="btn-tiny x-publish-open">X 发布</button>'
+                '<span class="x-publish-posted-stamp" title="">已发布</span>'
+                if llm_ready
+                else '<span class="x-publish-disabled">配置 LLM 后可用</span>'
+            )
+            + '</div>'
             + render_object_list(
                 report.get("airdrop_watchlist") or [],
                 ["project", "why_it_matters", "likely_actions", "deadline_or_stage"],
@@ -1741,6 +2249,7 @@ def render_analysis_html(
   <div class="summary-card textual" id="analysisControlsCard">
     <span class="label">操作</span>
     <div class="control-actions"><button type="button" class="btn" id="runLatestAnalysisBtn">手动</button><button type="button" class="btn secondary" id="pushLatestTelegramBtn">推送TG</button><button type="button" class="btn secondary" id="openStrategyModal">⚙️设置</button><a class="btn secondary" href="/settings#analysis-prompt" style="text-align:center;text-decoration:none;line-height:1.2">Prompt</a><div id="manualAnalysisStatus" class="status-box" aria-live="polite"></div></div>
+    <div id="manualActionFeedback" role="status" aria-live="polite" style="margin-top:8px;font-size:.78rem;line-height:1.4;min-height:1.35em;color:#6e6e73"></div>
   </div>
 </section>
 <div class="pager-dock"><div class="pager"><span class="pager-summary">共 <strong>{total}</strong> 条分析报告，当前显示 <strong>{row_count}</strong> 条（每页 {limit} 条，偏移 {offset}）。</span>{nav_pager_html}</div></div>
@@ -1779,12 +2288,35 @@ def render_analysis_html(
     <div id="strategySettingsFeedback"></div>
   </div>
 </div>
+<div class="modal-overlay" id="xPublishModal" role="dialog" aria-modal="true" aria-labelledby="xPublishModalTitle">
+  <div class="modal-box modal-box-wide">
+    <button type="button" class="modal-close-btn" id="xPublishModalClose" aria-label="关闭">✕</button>
+    <h3 id="xPublishModalTitle">X 发布（空投观察）</h3>
+    <p style="margin:0 0 12px;font-size:.86rem;line-height:1.5;color:#6e6e73">先做热度筛选，再生成文案；正文在下方「汇总」里一块预览与修改，最后 Post to X。仅可通过右上角 ✕ 或 Esc 关闭本弹窗。</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:10px;align-items:center">
+      <button type="button" class="btn" id="xPublishRankBtn">热度筛选</button>
+      <button type="button" class="btn secondary" id="xPublishDraftBtn" disabled>生成推文</button>
+      <a class="btn" id="xPublishPostToX" href="https://x.com/intent/tweet?text=%20" target="_blank" rel="noopener noreferrer" style="display:none;text-decoration:none;line-height:1.25;text-align:center;align-items:center">Post to X</a>
+      <span id="xPublishPostedStamp" class="x-publish-posted-stamp xp-modal-posted" title="" aria-hidden="true">已发布</span>
+    </div>
+    <div id="xPublishFeedback" style="font-size:.84rem;min-height:1.2em;margin-bottom:8px;color:#6e6e73"></div>
+    <div id="xPublishRankPanel" style="display:none;margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(250,245,255,.65);border:1px solid rgba(124,58,237,.2);font-size:.86rem;line-height:1.55"></div>
+    <div id="xPublishComposerPanel" style="display:none;margin-bottom:6px">
+      <div class="xp-composer-head">
+        <label for="xPublishComposer">推文汇总（预览即正文）</label>
+        <span class="xp-composer-hint">与 Post to X 使用同一段文字；可直接改标点、换行与标签。</span>
+      </div>
+      <textarea id="xPublishComposer" rows="16" spellcheck="false" placeholder="完成热度筛选并生成推文后，全文会出现在这里；也可先写再保存。"></textarea>
+    </div>
+  </div>
+</div>
 <div class="analysis-runs">{"".join(cards) if cards else '<section class="panel"><p>暂无分析结果。</p></section>'}</div>
 """
     script_html = """<script>
 const manualAnalysisBtn = document.getElementById('runLatestAnalysisBtn');
 const pushLatestTelegramBtn = document.getElementById('pushLatestTelegramBtn');
 const manualAnalysisStatus = document.getElementById('manualAnalysisStatus');
+const manualActionFeedback = document.getElementById('manualActionFeedback');
 const strategyModal = document.getElementById('strategyModal');
 const openStrategyModalBtn = document.getElementById('openStrategyModal');
 const strategyModalClose = document.getElementById('strategyModalClose');
@@ -1822,13 +2354,18 @@ async function openStrategyModal() {
   try {
     const resp = await fetch('/settings/runtime');
     const data = await resp.json();
-    const s = data.settings || {};
-    document.getElementById('strat_min_tweets').value = s.analysis_trigger_min_tweets ?? '';
-    document.getElementById('strat_min_chars').value = s.analysis_trigger_min_chars ?? '';
-    setWaitTimeInputs(Number(s.analysis_poll_sec ?? 0));
-    document.getElementById('strat_max_chars').value = s.analysis_max_chars ?? '';
+    if (!resp.ok || !data.settings) {
+      strategyFeedback.textContent = '加载失败：' + ((data && data.error) || ('HTTP ' + resp.status));
+      strategyFeedback.style.color = '#dc2626';
+    } else {
+      const s = data.settings || {};
+      document.getElementById('strat_min_tweets').value = s.analysis_trigger_min_tweets ?? '';
+      document.getElementById('strat_min_chars').value = s.analysis_trigger_min_chars ?? '';
+      setWaitTimeInputs(Number(s.analysis_poll_sec ?? 0));
+      document.getElementById('strat_max_chars').value = s.analysis_max_chars ?? '';
+    }
   } catch(e) {
-    strategyFeedback.textContent = '加载当前参数失败';
+    strategyFeedback.textContent = '加载当前参数失败：' + e;
     strategyFeedback.style.color = '#dc2626';
   }
   strategyModal.classList.add('open');
@@ -1862,14 +2399,14 @@ strategyModalSave?.addEventListener('click', async () => {
       body: JSON.stringify(payload),
     });
     const data = await resp.json();
-    if (data.ok) {
-      strategyFeedback.textContent = '✓ 已保存，立即生效';
-      strategyFeedback.style.color = '#15803d';
-      window.setTimeout(closeStrategyModal, 900);
-    } else {
-      strategyFeedback.textContent = data.error || '保存失败';
+    if (!resp.ok || data.ok === false) {
+      strategyFeedback.textContent = '保存失败：' + (data && data.error ? String(data.error) : ('HTTP ' + resp.status));
       strategyFeedback.style.color = '#dc2626';
+      return;
     }
+    strategyFeedback.textContent = '保存成功，已立即生效';
+    strategyFeedback.style.color = '#15803d';
+    window.setTimeout(closeStrategyModal, 900);
   } catch(e) {
     strategyFeedback.textContent = String(e);
     strategyFeedback.style.color = '#dc2626';
@@ -1908,6 +2445,12 @@ async function refreshAnalysisStatus() {
     }
 }
 
+function setManualActionFeedback(text, kind) {
+  if (!manualActionFeedback) return;
+  manualActionFeedback.textContent = text || '';
+  manualActionFeedback.style.color = kind === 'success' ? '#14804A' : kind === 'error' ? '#b42318' : '#6e6e73';
+}
+
 function setManualAnalysisStatus(kind) {
     const icons = { success: '✓', info: '⏳', error: '✕' };
     manualAnalysisStatus.className = kind;
@@ -1923,6 +2466,7 @@ function setManualAnalysisStatus(kind) {
 manualAnalysisBtn?.addEventListener('click', async () => {
     manualAnalysisBtn.disabled = true;
     setManualAnalysisStatus('info');
+    setManualActionFeedback('正在请求手动分析…', 'info');
     try {
         const resp = await fetch('/analysis/run-latest', { method: 'POST' });
         const payload = await resp.json();
@@ -1930,9 +2474,11 @@ manualAnalysisBtn?.addEventListener('click', async () => {
             throw new Error(payload.error || '手动分析失败');
         }
         setManualAnalysisStatus('success');
+        setManualActionFeedback('操作成功：分析任务已完成，页面将刷新。', 'success');
         window.setTimeout(() => window.location.reload(), 1200);
     } catch (error) {
         setManualAnalysisStatus('error');
+        setManualActionFeedback('操作失败：' + (error && error.message ? error.message : String(error)), 'error');
     } finally {
         manualAnalysisBtn.disabled = false;
     }
@@ -1941,6 +2487,7 @@ manualAnalysisBtn?.addEventListener('click', async () => {
 pushLatestTelegramBtn?.addEventListener('click', async () => {
     pushLatestTelegramBtn.disabled = true;
     setManualAnalysisStatus('info');
+    setManualActionFeedback('正在推送 Telegram…', 'info');
     try {
         const resp = await fetch('/analysis/push-latest-telegram', { method: 'POST' });
         const payload = await resp.json();
@@ -1948,12 +2495,399 @@ pushLatestTelegramBtn?.addEventListener('click', async () => {
             throw new Error(payload.error || '推送 Telegram 失败');
         }
         setManualAnalysisStatus('success');
+        setManualActionFeedback('操作成功：Telegram 推送已完成。', 'success');
     } catch (error) {
         setManualAnalysisStatus('error');
+        setManualActionFeedback('操作失败：' + (error && error.message ? error.message : String(error)), 'error');
     } finally {
         pushLatestTelegramBtn.disabled = false;
     }
 });
+
+const xPublishModal = document.getElementById('xPublishModal');
+const xPublishModalClose = document.getElementById('xPublishModalClose');
+const xPublishRankBtn = document.getElementById('xPublishRankBtn');
+const xPublishDraftBtn = document.getElementById('xPublishDraftBtn');
+const xPublishPostToX = document.getElementById('xPublishPostToX');
+const xPublishFeedback = document.getElementById('xPublishFeedback');
+const xPublishRankPanel = document.getElementById('xPublishRankPanel');
+const xPublishComposerPanel = document.getElementById('xPublishComposerPanel');
+const xPublishComposer = document.getElementById('xPublishComposer');
+const xPublishState = { runId: null, selectedItems: null, rankSnapshot: null, draftSaveTimer: null, postedToXAt: null };
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function mergeDraftDisplayText(d) {
+  if (!d) return '';
+  const ft = String(d.full_text || '').trim();
+  if (ft) return String(d.full_text);
+  const parts = [];
+  if (String(d.main_tweet || '').trim()) parts.push(String(d.main_tweet).trim());
+  const thr = d.thread;
+  if (Array.isArray(thr)) {
+    thr.forEach((line) => {
+      const t = String(line || '').trim();
+      if (t) parts.push(t);
+    });
+  } else if (typeof thr === 'string' && thr.trim()) {
+    thr.split(/\\r?\\n/).forEach((line) => {
+      const t = line.trim();
+      if (t) parts.push(t);
+    });
+  }
+  if (String(d.hashtags_line || '').trim()) parts.push(String(d.hashtags_line).trim());
+  return parts.join('\\n\\n');
+}
+
+function hasRankSelection() {
+  return !!(xPublishState.selectedItems && xPublishState.selectedItems.length);
+}
+
+function applyPostedStampToCard(runId, postedAt) {
+  if (!runId) return;
+  const sec = document.querySelector('section.analysis-run[data-run-id="' + String(runId) + '"]');
+  if (!sec) return;
+  const st = sec.querySelector('.x-publish-posted-stamp');
+  if (!st) return;
+  if (postedAt) {
+    st.classList.add('is-on');
+    st.title = '已记录点击 Post to X（' + String(postedAt) + '）';
+  } else {
+    st.classList.remove('is-on');
+    st.removeAttribute('title');
+  }
+}
+
+function applyPostedStampToModal(postedAt) {
+  const el = document.getElementById('xPublishPostedStamp');
+  if (!el) return;
+  if (postedAt) {
+    el.classList.add('is-on');
+    el.title = '已记录点击 Post to X（' + String(postedAt) + '）';
+  } else {
+    el.classList.remove('is-on');
+    el.removeAttribute('title');
+  }
+}
+
+async function hydratePostedStampsFromDom() {
+  const secs = document.querySelectorAll('section.analysis-run[data-run-id]');
+  const ids = [];
+  secs.forEach((s) => {
+    const id = s.getAttribute('data-run-id');
+    if (id) ids.push(id);
+  });
+  if (!ids.length) return;
+  try {
+    const resp = await fetch('/analysis/publish/airdrop-posted-map?run_ids=' + encodeURIComponent(ids.join(',')));
+    const j = await resp.json();
+    if (!resp.ok || !j || !j.ok || !j.postedMap) return;
+    const pm = j.postedMap;
+    Object.keys(pm).forEach((k) => {
+      applyPostedStampToCard(k, pm[k]);
+    });
+  } catch (e) {
+    console.warn('posted-map', e);
+  }
+}
+
+function setXPublishFeedback(text, kind) {
+  if (!xPublishFeedback) return;
+  xPublishFeedback.textContent = text || '';
+  xPublishFeedback.style.color = kind === 'ok' ? '#15803d' : kind === 'bad' ? '#b42318' : '#6e6e73';
+}
+
+function syncRankButtonLabel() {
+  if (!xPublishRankBtn) return;
+  xPublishRankBtn.textContent = hasRankSelection() ? '重新热度筛选' : '热度筛选';
+}
+
+function syncDraftButtonLabel() {
+  if (!xPublishDraftBtn) return;
+  const t = xPublishComposer && xPublishComposer.value ? xPublishComposer.value.trim() : '';
+  xPublishDraftBtn.textContent = t ? '重新生成推文' : '生成推文';
+}
+
+function updateComposerPanelVisibility() {
+  if (!xPublishComposerPanel) return;
+  const txt = xPublishComposer && xPublishComposer.value.trim();
+  xPublishComposerPanel.style.display = hasRankSelection() || txt ? 'block' : 'none';
+}
+
+function clearXPublishUi() {
+  xPublishState.selectedItems = null;
+  xPublishState.rankSnapshot = null;
+  xPublishState.postedToXAt = null;
+  if (xPublishRankPanel) {
+    xPublishRankPanel.style.display = 'none';
+    xPublishRankPanel.innerHTML = '';
+  }
+  if (xPublishComposer) xPublishComposer.value = '';
+  if (xPublishComposerPanel) xPublishComposerPanel.style.display = 'none';
+  if (xPublishDraftBtn) {
+    xPublishDraftBtn.disabled = true;
+    xPublishDraftBtn.textContent = '生成推文';
+  }
+  syncRankButtonLabel();
+  applyPostedStampToModal(null);
+  syncPostToXLink();
+}
+
+function renderRankFromPayload(data) {
+  if (!xPublishRankPanel || !data) return;
+  const rc = data.recommended_count;
+  const note = data.overall_note || '';
+  const order = (data.ranked_indices || []).join(' → ');
+  const sel = data.selected_items || [];
+  let html = '<div><strong>建议本轮条数</strong>：' + escapeHtml(String(rc)) + '</div>';
+  html += '<div style="margin-top:6px"><strong>排序</strong>（原列表索引）：' + escapeHtml(String(order)) + '</div>';
+  if (note) html += '<div style="margin-top:8px"><strong>模型摘要</strong>：' + escapeHtml(note) + '</div>';
+  html += '<div style="margin-top:10px"><strong>将用于生成推文的条目</strong>：</div><ol style="margin:6px 0 0;padding-left:1.1rem">';
+  for (let i = 0; i < sel.length; i++) {
+    const p = sel[i] && (sel[i].project || sel[i].title || JSON.stringify(sel[i]).slice(0, 120));
+    html += '<li>' + escapeHtml(String(p)) + '</li>';
+  }
+  html += '</ol>';
+  xPublishRankPanel.innerHTML = html;
+  xPublishRankPanel.style.display = 'block';
+}
+
+function fillComposerFromDraft(draft) {
+  if (!xPublishComposer || !draft) return;
+  const merged = mergeDraftDisplayText(draft);
+  xPublishComposer.value = merged;
+  updateComposerPanelVisibility();
+  syncDraftButtonLabel();
+  syncPostToXLink();
+}
+
+async function persistDraftToServer() {
+  const rid = xPublishState.runId;
+  if (!rid || !xPublishComposer) return;
+  const trimmed = xPublishComposer.value.trim();
+  if (!hasRankSelection() && !trimmed) return;
+  try {
+    await fetch('/analysis/publish/airdrop-save-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ analysisRunId: Number(rid), draft: { full_text: xPublishComposer.value } }),
+    });
+  } catch (e) {
+    console.warn('airdrop draft save', e);
+  }
+}
+
+function syncPostToXLink() {
+  if (!xPublishPostToX || !xPublishComposer) return;
+  const full = xPublishComposer.value.trim();
+  if (!full) {
+    xPublishPostToX.style.display = 'none';
+    return;
+  }
+  const enc = encodeURIComponent(full);
+  const maxEnc = 120000;
+  xPublishPostToX.style.display = 'inline-flex';
+  if (enc.length > maxEnc) {
+    xPublishPostToX.href = '#';
+    xPublishPostToX.setAttribute('aria-disabled', 'true');
+    xPublishPostToX.style.opacity = '0.5';
+    xPublishPostToX.title = '编码后过长，请缩短后再 Post';
+  } else {
+    xPublishPostToX.href = 'https://x.com/intent/tweet?text=' + enc;
+    xPublishPostToX.removeAttribute('aria-disabled');
+    xPublishPostToX.style.opacity = '';
+    xPublishPostToX.title = '在 X 打开发帖框（与汇总正文一致）';
+  }
+}
+
+function scheduleDraftPersist() {
+  if (xPublishState.draftSaveTimer) window.clearTimeout(xPublishState.draftSaveTimer);
+  xPublishState.draftSaveTimer = window.setTimeout(() => {
+    xPublishState.draftSaveTimer = null;
+    void persistDraftToServer();
+  }, 600);
+}
+
+async function openXPublishModal(runId) {
+  clearXPublishUi();
+  xPublishState.runId = String(runId);
+  if (xPublishModal) xPublishModal.classList.add('open');
+  try {
+    const resp = await fetch('/analysis/publish/airdrop-saved?analysis_run_id=' + encodeURIComponent(String(runId)));
+    const d = await resp.json();
+    if (!resp.ok || !d.ok) throw new Error(d.error || ('HTTP ' + resp.status));
+    if (d.rank && d.rank.selected_items && d.rank.selected_items.length) {
+      xPublishState.rankSnapshot = d.rank;
+      xPublishState.selectedItems = d.rank.selected_items;
+      renderRankFromPayload(d.rank);
+      if (xPublishDraftBtn) xPublishDraftBtn.disabled = false;
+    }
+    syncRankButtonLabel();
+    if (d.draft) fillComposerFromDraft(d.draft);
+    else updateComposerPanelVisibility();
+    syncPostToXLink();
+    xPublishState.postedToXAt = d.postedToXAt || null;
+    applyPostedStampToModal(xPublishState.postedToXAt);
+    if (d.postedToXAt) applyPostedStampToCard(String(runId), d.postedToXAt);
+    if (d.rank && d.rank.selected_items && d.rank.selected_items.length) {
+      setXPublishFeedback('已从服务端恢复该次分析的进度' + (d.draft ? '（含推文）' : '') + '。', 'ok');
+    } else {
+      setXPublishFeedback('分析 #' + runId + '：可先进行「热度筛选」。', '');
+    }
+  } catch (err) {
+    setXPublishFeedback('加载保存的进度失败：' + (err && err.message ? err.message : err), 'bad');
+  }
+}
+
+async function closeXPublishModal() {
+  await persistDraftToServer();
+  if (xPublishModal) xPublishModal.classList.remove('open');
+}
+
+document.addEventListener('click', (e) => {
+  const opener = e.target.closest('.x-publish-open');
+  if (!opener) return;
+  const sec = opener.closest('section.analysis-run');
+  if (!sec) return;
+  const rid = sec.getAttribute('data-run-id');
+  if (!rid) return;
+  void openXPublishModal(rid);
+});
+
+xPublishModalClose?.addEventListener('click', () => { void closeXPublishModal(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && xPublishModal && xPublishModal.classList.contains('open')) void closeXPublishModal();
+});
+
+xPublishPostToX?.addEventListener('click', (e) => {
+  if (xPublishPostToX.getAttribute('aria-disabled') === 'true') {
+    e.preventDefault();
+    return;
+  }
+  e.preventDefault();
+  const url = xPublishPostToX.getAttribute('href') || '';
+  const runId = xPublishState.runId;
+  void (async () => {
+    if (runId) {
+      try {
+        const r = await fetch('/analysis/publish/airdrop-mark-posted', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ analysisRunId: Number(runId) }),
+        });
+        const j = await r.json();
+        if (r.ok && j && j.ok && j.postedToXAt) {
+          xPublishState.postedToXAt = j.postedToXAt;
+          applyPostedStampToModal(j.postedToXAt);
+          applyPostedStampToCard(runId, j.postedToXAt);
+        }
+      } catch (err) {
+        console.warn('airdrop-mark-posted', err);
+      }
+    }
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    } catch (err2) {
+      window.location.href = url;
+    }
+  })();
+});
+
+['input', 'change'].forEach((ev) => {
+  xPublishComposer?.addEventListener(ev, () => {
+    updateComposerPanelVisibility();
+    syncDraftButtonLabel();
+    syncPostToXLink();
+    scheduleDraftPersist();
+  });
+});
+
+async function runAirdropRankApi(clearDraftAfter) {
+  if (!xPublishState.runId) return;
+  if (xPublishRankBtn) xPublishRankBtn.disabled = true;
+  if (xPublishDraftBtn) xPublishDraftBtn.disabled = true;
+  setXPublishFeedback('正在调用模型做热度筛选…', '');
+  try {
+    const resp = await fetch('/analysis/publish/airdrop-rank', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ analysisRunId: Number(xPublishState.runId), clearDraft: clearDraftAfter }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    const rankSnap = {
+      recommended_count: data.recommended_count,
+      ranked_indices: data.ranked_indices,
+      selected_items: data.selected_items || [],
+      overall_note: data.overall_note || '',
+      per_rank_notes: data.per_rank_notes || [],
+    };
+    xPublishState.rankSnapshot = rankSnap;
+    xPublishState.selectedItems = rankSnap.selected_items;
+    renderRankFromPayload(rankSnap);
+    syncRankButtonLabel();
+    if (!clearDraftAfter && data.savedDraft && mergeDraftDisplayText(data.savedDraft).trim()) {
+      fillComposerFromDraft(data.savedDraft);
+    } else if (clearDraftAfter && xPublishComposer) {
+      xPublishComposer.value = '';
+    }
+    updateComposerPanelVisibility();
+    if (xPublishDraftBtn) xPublishDraftBtn.disabled = !hasRankSelection();
+    syncDraftButtonLabel();
+    syncPostToXLink();
+    setXPublishFeedback('热度结果已写入服务端。', 'ok');
+  } catch (err) {
+    setXPublishFeedback(String(err && err.message ? err.message : err), 'bad');
+  } finally {
+    if (xPublishRankBtn) xPublishRankBtn.disabled = false;
+    if (xPublishDraftBtn) xPublishDraftBtn.disabled = !hasRankSelection();
+    syncRankButtonLabel();
+  }
+}
+
+xPublishRankBtn?.addEventListener('click', () => {
+  const clearDraft = hasRankSelection();
+  void runAirdropRankApi(clearDraft);
+});
+
+async function runAirdropDraftApi() {
+  if (!xPublishState.selectedItems || !xPublishState.selectedItems.length) return;
+  if (xPublishDraftBtn) xPublishDraftBtn.disabled = true;
+  if (xPublishRankBtn) xPublishRankBtn.disabled = true;
+  setXPublishFeedback('正在生成发帖文案…', '');
+  try {
+    const resp = await fetch('/analysis/publish/airdrop-draft', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        analysisRunId: Number(xPublishState.runId),
+        selectedItems: xPublishState.selectedItems,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    const pack = {
+      main_tweet: data.main_tweet,
+      thread: data.thread,
+      hashtags_line: data.hashtags_line,
+    };
+    fillComposerFromDraft(pack);
+    await persistDraftToServer();
+    setXPublishFeedback('推文已写入服务端。', 'ok');
+  } catch (err) {
+    setXPublishFeedback(String(err && err.message ? err.message : err), 'bad');
+  } finally {
+    if (xPublishDraftBtn) xPublishDraftBtn.disabled = !hasRankSelection();
+    if (xPublishRankBtn) xPublishRankBtn.disabled = false;
+    syncDraftButtonLabel();
+  }
+}
+
+xPublishDraftBtn?.addEventListener('click', () => { void runAirdropDraftApi(); });
+
+void hydratePostedStampsFromDom();
 
 refreshAnalysisStatus();
 window.setInterval(refreshAnalysisStatus, 3000);

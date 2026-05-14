@@ -160,6 +160,30 @@ def load_latest_analysis_run_summary(
         ).fetchone()
 
 
+def load_analysis_run_by_id(
+    analysis_db_path: Path,
+    *,
+    run_id: int,
+    ensure_schema: Callable[[], None],
+) -> Optional[sqlite3.Row]:
+    """按主键读取单条分析 run；不存在则返回 None。"""
+    if not analysis_db_path.exists() or int(run_id) <= 0:
+        return None
+
+    ensure_schema()
+    with sqlite3.connect(analysis_db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            """
+            SELECT id, ingest_batch_id, collection_run_id, created_at, model, status, input_json, report_json, error, page_url, page_title, tweet_count, telegram_status, telegram_error
+            FROM analysis_runs
+            WHERE id = ?
+            LIMIT 1
+            """,
+            (int(run_id),),
+        ).fetchone()
+
+
 def load_recent_analysis_runs(
     analysis_db_path: Path,
     *,

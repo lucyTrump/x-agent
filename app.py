@@ -1,5 +1,6 @@
 import html
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -7,6 +8,8 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
+import uuid
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,7 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 from flask import Flask, jsonify, request, Response
 from flask_sock import Sock
-from x_agent.analysis_clients import build_analysis_system_prompt, build_analysis_user_prompt, call_analysis_model as call_analysis_model_client, call_analysis_model_with_fallback as call_analysis_model_with_fallback_client, normalize_analysis_report, push_analysis_to_telegram as push_analysis_to_telegram_client, telegram_api_request as telegram_api_request_client
+from x_agent.analysis_clients import build_analysis_system_prompt, build_analysis_user_prompt, call_analysis_model as call_analysis_model_client, call_analysis_model_with_fallback as call_analysis_model_with_fallback_client, call_json_chat_completion_with_fallback as call_json_chat_completion_with_fallback_client, normalize_analysis_report, push_analysis_to_telegram as push_analysis_to_telegram_client, telegram_api_request as telegram_api_request_client
 from x_agent.analysis_prompt_template import (
     ANALYSIS_PROMPT_PACK_SETTINGS_KEY,
     SAMPLE_INPUT_PAYLOAD,
@@ -29,11 +32,43 @@ from x_agent.analysis_prompt_template import (
 )
 from x_agent.analysis_orchestrator import dispatch_pending_analysis as dispatch_pending_analysis_flow, get_pending_analysis_backlog as get_pending_analysis_backlog_flow, load_pending_tweets_for_analysis as load_pending_tweets_for_analysis_flow, maybe_trigger_analysis as maybe_trigger_analysis_flow, run_pending_analysis_once as run_pending_analysis_once_flow
 from x_agent.analysis_runtime import analyze_ingest_batch as analyze_ingest_batch_flow
-from x_agent.analysis_service import format_analysis_for_telegram, get_analysis_trigger_state, split_telegram_message
 from x_agent.analysis_payload import build_analysis_input
+from x_agent.analysis_service import format_analysis_for_telegram, get_analysis_trigger_state, split_telegram_message
+from x_agent.airdrop_x_publish import (
+    AIRDROP_DRAFT_SYSTEM,
+    AIRDROP_RANK_SYSTEM,
+    apply_airdrop_draft_response,
+    apply_airdrop_rank_response,
+    build_airdrop_draft_user_message,
+    build_airdrop_rank_user_message,
+    sanitize_airdrop_watchlist,
+)
 from x_agent.common import append_query_params, iso_to_unix, normalize_collection_run_id, utc_iso_z_from_timestamp
+from x_agent.openai_catalog import (
+    catalog_entry_public,
+    fetch_openai_compatible_model_ids,
+    normalize_catalog_entry_for_storage,
+    normalize_catalog_key,
+    normalize_llm_baseurl,
+)
 from x_agent.desktop_runtime import open_new_chrome_home as open_new_chrome_home_runtime
-from x_agent.repositories.analysis_repository import ensure_analysis_db_schema as ensure_analysis_db_schema_repo, load_analysis_run_count, load_latest_analysis_run_summary, load_latest_success_analysis_run, load_latest_success_input_json, load_recent_analysis_runs, save_analysis_run, update_analysis_run_telegram_result as update_analysis_run_telegram_result_repo
+from x_agent.repositories.airdrop_publish_repository import (
+    ensure_airdrop_publish_db_schema as ensure_airdrop_publish_db_schema_repo,
+    list_airdrop_posted_to_x_at as list_airdrop_posted_to_x_at_repo,
+    load_airdrop_publish_state as load_airdrop_publish_state_repo,
+    upsert_airdrop_publish_state as upsert_airdrop_publish_state_repo,
+)
+from x_agent.repositories.analysis_repository import (
+    ensure_analysis_db_schema as ensure_analysis_db_schema_repo,
+    load_analysis_run_by_id as load_analysis_run_by_id_repo,
+    load_analysis_run_count,
+    load_latest_analysis_run_summary,
+    load_latest_success_analysis_run,
+    load_latest_success_input_json,
+    load_recent_analysis_runs,
+    save_analysis_run,
+    update_analysis_run_telegram_result as update_analysis_run_telegram_result_repo,
+)
 from x_agent.repositories.ingest_repository import ensure_ingest_db_schema as ensure_ingest_db_schema_repo, ingest_tweet_rows
 from x_agent.repositories.settings_repository import ensure_settings_db_schema, load_settings, save_settings
 from x_agent.repositories.tweet_repository import load_data_browser_page, load_ingest_batch_for_analysis, load_latest_ingest_batch_for_analysis, load_next_unanalyzed_batch_for_analysis, mark_tweets_analyzed
@@ -58,8 +93,75 @@ from x_agent.app_config import load_app_config
 from x_agent.run_sequence_runtime import build_run_sequence_config, execute_run_sequence
 from x_agent.schedule_runtime import build_analysis_page_status, build_run_sequence_schedule_status, ensure_analysis_schedule_started, run_analysis_schedule_loop, run_run_sequence_schedule_loop, start_run_sequence_schedule, stop_run_sequence_schedule
 from x_agent.scheduler import resolve_schedule_next_due, resolve_schedule_start_due
+from werkzeug.exceptions import HTTPException as WerkzeugHTTPException
+
 app = Flask(__name__)
 sock = Sock(app)
+
+# HTTP 错误时写入终端的最大正文长度（字符）；避免极端大包刷爆终端。
+_HTTP_ERROR_LOG_MAX_CHARS = 512_000
+
+
+def _http_error_log_request_body() -> str:
+    try:
+        raw = request.get_data(as_text=True)
+    except Exception as exc:  # noqa: BLE001
+        return f"<request body unreadable: {exc}>"
+    if len(raw) > _HTTP_ERROR_LOG_MAX_CHARS:
+        return raw[:_HTTP_ERROR_LOG_MAX_CHARS] + f"\n... [truncated, total {len(raw)} chars]"
+    return raw or "(empty)"
+
+
+def _http_error_log_response_body(response: Response) -> str:
+    try:
+        raw = response.get_data(as_text=True)
+    except Exception as exc:  # noqa: BLE001
+        return f"<response body unreadable: {exc}>"
+    if len(raw) > _HTTP_ERROR_LOG_MAX_CHARS:
+        return raw[:_HTTP_ERROR_LOG_MAX_CHARS] + f"\n... [truncated, total {len(raw)} chars]"
+    return raw or "(empty)"
+
+
+@app.after_request
+def _log_http_error_responses_to_terminal(response: Response) -> Response:
+    """4xx/5xx 时把完整请求与响应正文打到 stderr，便于 ./dev.sh 终端排查。"""
+    if response.status_code < 400:
+        return response
+    try:
+        lines = [
+            "=" * 72,
+            f"[HTTP {response.status_code}] {request.method} {request.full_path or request.path}",
+            f"endpoint={getattr(request, 'endpoint', None)!s} remote={request.remote_addr!s}",
+            "--- request body ---",
+            _http_error_log_request_body(),
+            "--- response body ---",
+            _http_error_log_response_body(response),
+            "=" * 72,
+        ]
+        print("\n".join(lines), flush=True, file=sys.stderr)
+    except Exception as log_exc:  # noqa: BLE001
+        print(f"[x-agent] HTTP error logging failed: {log_exc}", flush=True, file=sys.stderr)
+    return response
+
+
+@app.teardown_request
+def _log_unhandled_request_exceptions(exc: Optional[BaseException]) -> None:
+    """视图未捕获的异常：完整 traceback 打到 stderr（HTTP 层已映射的 Werkzeug 异常跳过）。"""
+    if exc is None:
+        return
+    if isinstance(exc, (SystemExit, KeyboardInterrupt)):
+        return
+    if isinstance(exc, WerkzeugHTTPException):
+        return
+    try:
+        print("=" * 72, flush=True, file=sys.stderr)
+        print(f"[UNHANDLED EXCEPTION] {request.method} {request.full_path or request.path}", flush=True, file=sys.stderr)
+        traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr, chain=True)
+        print("--- request body (at exception) ---", flush=True, file=sys.stderr)
+        print(_http_error_log_request_body(), flush=True, file=sys.stderr)
+        print("=" * 72, flush=True, file=sys.stderr)
+    except Exception as log_exc:  # noqa: BLE001
+        print(f"[x-agent] teardown logging failed: {log_exc}", flush=True, file=sys.stderr)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -68,6 +170,7 @@ APP_CONFIG = load_app_config(BASE_DIR)
 DB_PATH = APP_CONFIG.default_db_path
 ANALYSIS_DB_PATH = APP_CONFIG.default_analysis_db_path
 SETTINGS_DB_PATH = DATA_DIR / "x-agent-settings.db"
+AIRDROP_PUBLISH_DB_PATH = DATA_DIR / "x-agent-airdrop-publish.db"
 
 _db_init_lock = threading.Lock()
 _db_initialized = False
@@ -95,7 +198,6 @@ HTTP_LISTEN_PORT = 8787
 OPENAI_BASEURL = APP_CONFIG.openai_baseurl
 OPENAI_KEY = APP_CONFIG.openai_key
 OPENAI_MODEL = APP_CONFIG.openai_model
-OPENAI_PROVIDERS = APP_CONFIG.openai_providers
 ANALYSIS_TIMEOUT_SEC = APP_CONFIG.analysis_timeout_sec
 ANALYSIS_MAX_TWEETS_HARD = APP_CONFIG.analysis_max_tweets_hard
 ANALYSIS_MAX_CHARS = APP_CONFIG.analysis_max_chars
@@ -128,9 +230,17 @@ _run_sequence_schedule_state = RunSequenceScheduleState(interval_sec=900)
 _analysis_schedule_state = AnalysisScheduleState(interval_sec=ANALYSIS_POLL_SEC)
 _agent_runtime_state = AgentRuntimeState()
 
+# POST /run-sequence 与 /run-sequence/now 合并请求体时使用；不参与 run-sequence 配置。
+_RUN_SEQUENCE_SCHEDULE_ONLY_KEYS = frozenset(
+    {"intervalSec", "interval_sec", "immediateFirstRun", "immediate_first_run"},
+)
+
 RUN_SEQUENCE_SCHEDULE_SETTINGS_KEY = "run_sequence_schedule"
+OPENAI_PROVIDER_CATALOG_SETTINGS_KEY = "openai_provider_catalog"
 RUN_SEQUENCE_SCHEDULE_RESTORE_GRACE_SEC = 8.0
 SENSITIVE_MASK = "***"
+
+_openai_provider_catalog: List[Dict[str, Any]] = []
 
 SETTINGS_PAGE_HIDDEN_RUNTIME_KEYS = {
     "analysis_max_chars",
@@ -144,39 +254,6 @@ SETTINGS_PAGE_HIDDEN_RUNTIME_KEYS = {
 }
 
 INTEGRATION_SETTINGS_META = {
-    "openai_baseurl": {
-        "label": "OpenAI Base URL",
-        "description": "LLM API 基础地址，支持兼容 OpenAI 的服务地址。",
-        "group": "llm",
-        "sensitive": False,
-        "default": OPENAI_BASEURL,
-    },
-    "openai_model": {
-        "label": "OpenAI Model",
-        "description": "分析使用的大模型名称。",
-        "group": "llm",
-        "sensitive": False,
-        "default": OPENAI_MODEL,
-    },
-    "openai_key": {
-        "label": "OpenAI API Key",
-        "description": "敏感字段，前端仅显示马赛克，不回传明文。",
-        "group": "llm",
-        "sensitive": True,
-        "default": OPENAI_KEY,
-    },
-    "openai_providers": {
-        "label": "OpenAI Providers (JSON)",
-        "description": (
-            "多 provider 按序回退，JSON 数组格式，每项包含 baseurl / key / model 三个字段。"
-            "示例：[{\"baseurl\":\"https://api.openai.com\",\"key\":\"sk-xxx\",\"model\":\"gpt-4o\"}]。"
-            "非空时优先于上方三个单独字段；按数组顺序尝试，第一个成功即返回。"
-            "敏感字段，前端仅显示马赛克，不回传明文。"
-        ),
-        "group": "llm",
-        "sensitive": True,
-        "default": OPENAI_PROVIDERS,
-    },
     "telegram_chat_id": {
         "label": "Telegram Chat ID",
         "description": "推送目标 Chat ID（可为群组或频道）。",
@@ -200,6 +277,10 @@ INTEGRATION_SETTINGS_META = {
     },
 }
 
+_OPENAI_STORE_KEYS = ("openai_baseurl", "openai_model", "openai_key")
+_SENSITIVE_INTEGRATION_MASK_KEYS = frozenset({"openai_key", "telegram_bot_token"})
+_INTEGRATION_LOAD_KEYS = frozenset(INTEGRATION_SETTINGS_META) | frozenset(_OPENAI_STORE_KEYS)
+
 RUNTIME_SETTINGS_META = {
     "analysis_max_tweets_hard": {
         "label": "分析单次最多推文数",
@@ -214,6 +295,13 @@ RUNTIME_SETTINGS_META = {
         "min": 500,
         "max": 500000,
         "default": ANALYSIS_MAX_CHARS,
+    },
+    "analysis_timeout_sec": {
+        "label": "大模型单次请求超时（秒）",
+        "description": "调用 chat/completions 时整次 HTTP 等待上限（含连接与读响应）；慢模型或大输出可调大，保存后立即生效。",
+        "min": 30,
+        "max": 7200,
+        "default": ANALYSIS_TIMEOUT_SEC,
     },
     "analysis_poll_sec": {
         "label": "分析轮询间隔（秒）",
@@ -346,6 +434,7 @@ def _snapshot_runtime_settings() -> Dict[str, int]:
         return {
             "analysis_max_tweets_hard": ANALYSIS_MAX_TWEETS_HARD,
             "analysis_max_chars": ANALYSIS_MAX_CHARS,
+            "analysis_timeout_sec": ANALYSIS_TIMEOUT_SEC,
             "analysis_poll_sec": ANALYSIS_POLL_SEC,
             "analysis_trigger_min_tweets": ANALYSIS_TRIGGER_MIN_TWEETS,
             "analysis_trigger_min_chars": ANALYSIS_TRIGGER_MIN_CHARS,
@@ -366,7 +455,6 @@ def _snapshot_integration_settings() -> Dict[str, str]:
             "openai_baseurl": OPENAI_BASEURL,
             "openai_model": OPENAI_MODEL,
             "openai_key": OPENAI_KEY,
-            "openai_providers": OPENAI_PROVIDERS,
             "telegram_chat_id": TELEGRAM_CHAT_ID,
             "telegram_bot_token": TELEGRAM_BOT_TOKEN,
             "upload_endpoint": DEFAULT_UPLOAD_ENDPOINT,
@@ -376,19 +464,19 @@ def _snapshot_integration_settings() -> Dict[str, str]:
 def _masked_integration_settings() -> Dict[str, Dict[str, Any]]:
     current = _snapshot_integration_settings()
     masked: Dict[str, Dict[str, Any]] = {}
-    for key, meta in INTEGRATION_SETTINGS_META.items():
-        value = str(current.get(key) or "")
-        is_sensitive = bool(meta.get("sensitive"))
+    for key, value in current.items():
+        val_str = str(value or "")
+        is_sensitive = key in _SENSITIVE_INTEGRATION_MASK_KEYS
         masked[key] = {
-            "value": SENSITIVE_MASK if (is_sensitive and value) else value,
-            "configured": bool(value),
+            "value": SENSITIVE_MASK if (is_sensitive and val_str) else val_str,
+            "configured": bool(val_str),
             "sensitive": is_sensitive,
         }
     return masked
 
 
 def _apply_integration_settings(new_values: Dict[str, Any]) -> Dict[str, Any]:
-    global OPENAI_BASEURL, OPENAI_MODEL, OPENAI_KEY, OPENAI_PROVIDERS, TELEGRAM_CHAT_ID, TELEGRAM_BOT_TOKEN, DEFAULT_UPLOAD_ENDPOINT
+    global OPENAI_BASEURL, OPENAI_MODEL, OPENAI_KEY, TELEGRAM_CHAT_ID, TELEGRAM_BOT_TOKEN, DEFAULT_UPLOAD_ENDPOINT
 
     current = _snapshot_integration_settings()
     resolved = dict(current)
@@ -409,11 +497,23 @@ def _apply_integration_settings(new_values: Dict[str, Any]) -> Dict[str, Any]:
             resolved[key] = value
             changed_keys.append(key)
 
+    for key in _OPENAI_STORE_KEYS:
+        if key not in new_values:
+            continue
+        raw = new_values.get(key)
+        if raw is None:
+            continue
+        value = str(raw).strip()
+        if key == "openai_key" and value == SENSITIVE_MASK:
+            continue
+        if value != str(current.get(key, "") or "").strip():
+            resolved[key] = value
+            changed_keys.append(key)
+
     with _integration_settings_lock:
         OPENAI_BASEURL = resolved["openai_baseurl"]
         OPENAI_MODEL = resolved["openai_model"]
         OPENAI_KEY = resolved["openai_key"]
-        OPENAI_PROVIDERS = resolved["openai_providers"]
         TELEGRAM_CHAT_ID = resolved["telegram_chat_id"]
         TELEGRAM_BOT_TOKEN = resolved["telegram_bot_token"]
         DEFAULT_UPLOAD_ENDPOINT = resolved["upload_endpoint"]
@@ -445,7 +545,7 @@ def _restart_analysis_scheduler_if_running() -> bool:
 
 
 def _apply_runtime_settings(new_values: Dict[str, Any]) -> Dict[str, Any]:
-    global ANALYSIS_MAX_TWEETS_HARD, ANALYSIS_MAX_CHARS
+    global ANALYSIS_MAX_TWEETS_HARD, ANALYSIS_MAX_CHARS, ANALYSIS_TIMEOUT_SEC
     global ANALYSIS_POLL_SEC, ANALYSIS_TRIGGER_MIN_TWEETS, ANALYSIS_TRIGGER_MIN_CHARS
     global DEFAULT_RUN_ROUNDS, DEFAULT_SCROLL_LINES, DEFAULT_SCROLL_TICK_PX
     global DEFAULT_AFTER_OPEN_DELAY_SEC, DEFAULT_CLOSE_TASK_TIMEOUT_SEC, DEFAULT_CAPTURE_TASK_TIMEOUT_SEC
@@ -466,6 +566,7 @@ def _apply_runtime_settings(new_values: Dict[str, Any]) -> Dict[str, Any]:
     with _runtime_settings_lock:
         ANALYSIS_MAX_TWEETS_HARD = resolved["analysis_max_tweets_hard"]
         ANALYSIS_MAX_CHARS = resolved["analysis_max_chars"]
+        ANALYSIS_TIMEOUT_SEC = resolved["analysis_timeout_sec"]
         ANALYSIS_POLL_SEC = resolved["analysis_poll_sec"]
         ANALYSIS_TRIGGER_MIN_TWEETS = resolved["analysis_trigger_min_tweets"]
         ANALYSIS_TRIGGER_MIN_CHARS = resolved["analysis_trigger_min_chars"]
@@ -500,7 +601,106 @@ def _load_runtime_settings_from_store() -> Dict[str, int]:
 def _load_integration_settings_from_store() -> Dict[str, Dict[str, Any]]:
     _ensure_settings_db_schema()
     stored = load_settings(SETTINGS_DB_PATH)
-    return _apply_integration_settings(stored)["current"]
+    filtered = {k: stored[k] for k in _INTEGRATION_LOAD_KEYS if k in stored}
+    result = _apply_integration_settings(filtered)
+    _load_openai_provider_catalog_from_store(stored.get(OPENAI_PROVIDER_CATALOG_SETTINGS_KEY))
+    return result["current"]
+
+
+def _snapshot_openai_provider_catalog_for_store() -> List[Dict[str, Any]]:
+    with _integration_settings_lock:
+        return [dict(x) for x in _openai_provider_catalog]
+
+
+def _load_openai_provider_catalog_from_store(raw: Any) -> None:
+    global _openai_provider_catalog
+    entries: List[Dict[str, Any]] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            norm = normalize_catalog_entry_for_storage(item)
+            if norm:
+                entries.append(norm)
+    with _integration_settings_lock:
+        _openai_provider_catalog = entries
+
+
+def _persist_openai_provider_catalog_to_store() -> None:
+    _ensure_settings_db_schema()
+    save_settings(
+        SETTINGS_DB_PATH,
+        {OPENAI_PROVIDER_CATALOG_SETTINGS_KEY: _snapshot_openai_provider_catalog_for_store()},
+        updated_at=_now_utc_iso(),
+    )
+
+
+def _catalog_has_entries() -> bool:
+    with _integration_settings_lock:
+        return len(_openai_provider_catalog) > 0
+
+
+def _resolve_active_catalog_provider_id() -> Optional[str]:
+    ab = normalize_llm_baseurl(OPENAI_BASEURL)
+    ak = normalize_catalog_key(OPENAI_KEY)
+    if not ab or not ak:
+        return None
+    with _integration_settings_lock:
+        for e in _openai_provider_catalog:
+            if normalize_llm_baseurl(str(e.get("baseurl") or "")) == ab and normalize_catalog_key(str(e.get("key") or "")) == ak:
+                return str(e.get("id") or "") or None
+    return None
+
+
+def _llm_providers_resolved() -> List[Dict[str, str]]:
+    """catalog 非空时仅用当前 openai_* 三字段；否则仅单组三字段。"""
+    if _catalog_has_entries():
+        return [
+            {
+                "baseurl": str(OPENAI_BASEURL or "").strip(),
+                "key": str(OPENAI_KEY or "").strip(),
+                "model": str(OPENAI_MODEL or "").strip(),
+            }
+        ]
+    return [{"baseurl": OPENAI_BASEURL, "key": OPENAI_KEY, "model": OPENAI_MODEL}]
+
+
+def _reconcile_active_llm_after_catalog_change() -> None:
+    """删除或变更 catalog 后：若当前三字段不再匹配任一条目，则回退到剩余首条或清空。"""
+    if not _catalog_has_entries():
+        _apply_integration_settings(
+            {
+                "openai_baseurl": "",
+                "openai_key": "",
+                "openai_model": "",
+            }
+        )
+        save_settings(
+            SETTINGS_DB_PATH,
+            _snapshot_integration_settings(),
+            updated_at=_now_utc_iso(),
+        )
+        return
+    if _resolve_active_catalog_provider_id() is not None:
+        return
+    with _integration_settings_lock:
+        first = _openai_provider_catalog[0] if _openai_provider_catalog else None
+    if not first:
+        return
+    models = first.get("models") if isinstance(first.get("models"), list) else []
+    model0 = str(models[0]) if models else str(OPENAI_MODEL or "")
+    _apply_integration_settings(
+        {
+            "openai_baseurl": str(first.get("baseurl") or ""),
+            "openai_key": str(first.get("key") or ""),
+            "openai_model": model0,
+        }
+    )
+    save_settings(
+        SETTINGS_DB_PATH,
+        _snapshot_integration_settings(),
+        updated_at=_now_utc_iso(),
+    )
 
 
 _analysis_prompt_pack: Dict[str, Any] = factory_prompt_pack()
@@ -576,8 +776,15 @@ def _load_run_sequence_schedule_store_payload() -> Dict[str, Any]:
 
 
 def _restore_run_sequence_schedule_from_store() -> bool:
+    """
+    从设置库恢复定时任务状态。
+
+    - enabled=true：按持久化的 nextDueUnix 规则启动后台线程（与原先一致）。
+    - enabled=false：只把 intervalSec / templateBody / 上次运行元数据载入内存，不启动线程。
+      这样用户停止定时后重启进程，手动 /run-sequence 与调度页仍能看到上次保存的参数。
+    """
     stored = _load_run_sequence_schedule_store_payload()
-    if not stored or not _coerce_bool(stored.get("enabled"), default=False):
+    if not stored:
         return False
 
     interval_sec = _bound_int(
@@ -591,6 +798,18 @@ def _restore_run_sequence_schedule_from_store() -> bool:
     remembered_immediate = _coerce_bool(stored.get("immediateFirstRun"), default=False)
     last_run_at_iso = str(stored.get("lastRunAt") or "")
     last_error = str(stored.get("lastError") or "")
+
+    if not _coerce_bool(stored.get("enabled"), default=False):
+        with _schedule_lock:
+            _run_sequence_schedule_state.enabled = False
+            _run_sequence_schedule_state.next_due_unix = 0.0
+            _run_sequence_schedule_state.interval_sec = interval_sec
+            _run_sequence_schedule_state.template_body = dict(template_body)
+            _run_sequence_schedule_state.last_immediate = remembered_immediate
+            _run_sequence_schedule_state.last_run_at_iso = last_run_at_iso
+            _run_sequence_schedule_state.last_error = last_error
+        return True
+
     try:
         stored_due_unix = float(stored.get("nextDueUnix") or 0.0)
     except (TypeError, ValueError):
@@ -936,6 +1155,62 @@ def _ensure_analysis_db_schema() -> None:
         _analysis_db_initialized = True
 
 
+def _ensure_airdrop_publish_db_schema() -> None:
+    ensure_airdrop_publish_db_schema_repo(AIRDROP_PUBLISH_DB_PATH)
+
+
+def _airdrop_publish_now_iso() -> str:
+    return datetime.utcnow().isoformat() + "Z"
+
+
+def _airdrop_rank_payload_for_store(applied: Dict[str, Any]) -> Dict[str, Any]:
+    keys = (
+        "recommended_count",
+        "ranked_indices",
+        "selected_indices",
+        "selected_items",
+        "overall_note",
+        "per_rank_notes",
+    )
+    return {k: applied[k] for k in keys if k in applied}
+
+
+def _airdrop_merge_draft_display_text(draft: Dict[str, Any]) -> str:
+    """将 main/thread/tags 拼成与前端展示一致的完整正文。"""
+    parts: List[str] = []
+    main = str(draft.get("main_tweet") or "").strip()
+    if main:
+        parts.append(main)
+    th = draft.get("thread")
+    if isinstance(th, list):
+        for line in th:
+            s = str(line or "").strip()
+            if s:
+                parts.append(s)
+    tags = str(draft.get("hashtags_line") or "").strip()
+    if tags:
+        parts.append(tags)
+    return "\n\n".join(parts)
+
+
+def _airdrop_draft_payload_for_store(draft: Dict[str, Any]) -> Dict[str, Any]:
+    ft = str(draft.get("full_text") or "").strip()
+    if ft:
+        return {"full_text": ft}
+    th = draft.get("thread")
+    if not isinstance(th, list):
+        th = []
+    base = {
+        "main_tweet": str(draft.get("main_tweet") or ""),
+        "thread": [str(x) for x in th],
+        "hashtags_line": str(draft.get("hashtags_line") or ""),
+    }
+    merged = _airdrop_merge_draft_display_text(base).strip()
+    if merged:
+        base["full_text"] = merged
+    return base
+
+
 def _ensure_db_schema() -> None:
     global _db_initialized
     with _db_init_lock:
@@ -998,25 +1273,10 @@ def _analysis_user_prompt(input_payload: Dict[str, Any], metadata: Dict[str, Any
         return build_analysis_user_prompt(input_payload)
 
 
-def _parse_openai_providers(raw: str) -> List[Dict[str, str]]:
-    """解析 OPENAI_PROVIDERS JSON 字符串，返回 provider 列表；非法或空时返回空列表。"""
-    if not raw or not raw.strip():
-        return []
-    try:
-        result = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
-        return []
-    if not isinstance(result, list):
-        return []
-    return [p for p in result if isinstance(p, dict)]
-
 
 def _llm_integration_ready() -> bool:
     """与 _call_analysis_model 使用同一套 provider 解析逻辑，至少一组含 baseurl + key 才视为已配置。"""
-    providers = _parse_openai_providers(OPENAI_PROVIDERS)
-    if not providers:
-        providers = [{"baseurl": OPENAI_BASEURL, "key": OPENAI_KEY, "model": OPENAI_MODEL}]
-    for p in providers:
+    for p in _llm_providers_resolved():
         base = str((p or {}).get("baseurl") or "").strip()
         key = str((p or {}).get("key") or "").strip()
         if base and key:
@@ -1025,9 +1285,7 @@ def _llm_integration_ready() -> bool:
 
 
 def _call_analysis_model(prompt_text: str, metadata: Dict[str, Any]) -> tuple[Dict[str, Any], str]:
-    providers = _parse_openai_providers(OPENAI_PROVIDERS)
-    if not providers:
-        providers = [{"baseurl": OPENAI_BASEURL, "key": OPENAI_KEY, "model": OPENAI_MODEL}]
+    providers = _llm_providers_resolved()
     pack = _snapshot_analysis_prompt_pack()
     prof = resolve_profile_for_metadata(pack, metadata)
     system_prompt = str(prof.get("systemPrompt") or "").strip() or build_analysis_system_prompt()
@@ -1038,6 +1296,30 @@ def _call_analysis_model(prompt_text: str, metadata: Dict[str, Any]) -> tuple[Di
         system_prompt=system_prompt,
         normalize_report=normalize_analysis_report,
     )
+
+
+def _call_publish_json_llm(system: str, user: str, *, temperature: float) -> Tuple[Dict[str, Any], str]:
+    providers = _llm_providers_resolved()
+    return call_json_chat_completion_with_fallback_client(
+        system_prompt=system,
+        user_prompt=user,
+        providers=providers,
+        analysis_timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        temperature=float(temperature),
+    )
+
+
+def _parse_airdrop_watchlist_from_analysis_row(row: Any) -> Tuple[List[Dict[str, Any]], str]:
+    try:
+        report = normalize_analysis_report(json.loads(row["report_json"] or "{}"))
+    except json.JSONDecodeError:
+        report = normalize_analysis_report({})
+    raw_watch = report.get("airdrop_watchlist") or []
+    if not isinstance(raw_watch, list):
+        raw_watch = []
+    watch = [x for x in raw_watch if isinstance(x, dict)]
+    summary = str(report.get("executive_summary") or "")
+    return watch, summary
 
 
 def _save_analysis_run(
@@ -1393,10 +1675,11 @@ def _build_settings_rows() -> List[Dict[str, str]]:
 
 def _build_integration_settings_rows() -> Dict[str, List[Dict[str, str]]]:
     current = _masked_integration_settings()
-    grouped: Dict[str, List[Dict[str, str]]] = {"llm": [], "telegram": [], "server": []}
+    grouped: Dict[str, List[Dict[str, str]]] = {"telegram": [], "server": []}
     for key, meta in INTEGRATION_SETTINGS_META.items():
         value_info = current.get(key, {})
-        grouped.setdefault(str(meta.get("group") or "llm"), []).append(
+        input_type = "password" if bool(meta.get("sensitive")) else "text"
+        grouped.setdefault(str(meta.get("group") or "telegram"), []).append(
             {
                 "key": key,
                 "label": str(meta["label"]),
@@ -1404,7 +1687,7 @@ def _build_integration_settings_rows() -> Dict[str, List[Dict[str, str]]]:
                 "value": str(value_info.get("value") or ""),
                 "configured": "1" if bool(value_info.get("configured")) else "0",
                 "sensitive": "1" if bool(meta.get("sensitive")) else "0",
-                "inputType": "password" if bool(meta.get("sensitive")) else "text",
+                "inputType": input_type,
             }
         )
     return grouped
@@ -1415,7 +1698,6 @@ def _settings_html() -> str:
     integration_rows = _build_integration_settings_rows()
     return render_settings_html(
         nav_html=_site_nav_html("settings"),
-        llm_rows=integration_rows.get("llm", []),
         telegram_rows=integration_rows.get("telegram", []),
         server_rows=integration_rows.get("server", []),
     )
@@ -1703,6 +1985,30 @@ def trigger_task():
     return jsonify(idle)
 
 
+def _merge_run_sequence_request_with_schedule_template(body: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    以持久化在调度状态中的 templateBody 为底，HTTP 请求 JSON 中的同名字段覆盖（显式传参优先）。
+    未出现在请求中的键沿用 template；template 为空时行为与原先「仅请求体」一致。
+    """
+    base = dict(_run_sequence_schedule_state.template_body or {})
+    incoming = dict(body or {})
+    merged = {**base, **incoming}
+    return {k: v for k, v in merged.items() if k not in _RUN_SEQUENCE_SCHEDULE_ONLY_KEYS}
+
+
+def _merge_schedule_start_template_body(body: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    POST /schedule/run-sequence/start 专用：以当前已持久化的 templateBody 为底，请求 JSON 中的采集字段覆盖。
+    避免仅提交 interval/空表单时把此前保存的 rounds 等参数整表替换掉。
+    """
+    incoming = dict(body or {})
+    incoming_template = {k: v for k, v in incoming.items() if k not in _RUN_SEQUENCE_SCHEDULE_ONLY_KEYS}
+    with _schedule_lock:
+        base = dict(_run_sequence_schedule_state.template_body or {})
+    merged = {**base, **incoming_template}
+    return {k: v for k, v in merged.items() if k not in _RUN_SEQUENCE_SCHEDULE_ONLY_KEYS}
+
+
 def _execute_run_sequence(body: Optional[Dict[str, Any]] = None) -> tuple[Dict[str, Any], int]:
     """
     执行与 POST /run-sequence 相同的流程（供 HTTP 与定时任务共用）。
@@ -1715,8 +2021,9 @@ def _execute_run_sequence(body: Optional[Dict[str, Any]] = None) -> tuple[Dict[s
             "error": "Chrome 扩展 WebSocket 未连接，无法执行 run-sequence",
             "agent": agent,
         }, 409
+    merged_body = _merge_run_sequence_request_with_schedule_template(body)
     config = build_run_sequence_config(
-        body,
+        merged_body,
         default_upload_endpoint=DEFAULT_UPLOAD_ENDPOINT,
         default_run_rounds=DEFAULT_RUN_ROUNDS,
         max_run_rounds=MAX_RUN_ROUNDS,
@@ -1761,15 +2068,12 @@ def _execute_run_sequence(body: Optional[Dict[str, Any]] = None) -> tuple[Dict[s
     return payload, status
 
 
-def _schedule_run_sequence_loop(
-    interval_sec: int, template_body: Dict[str, Any], immediate_first: bool
-) -> None:
+def _schedule_run_sequence_loop(interval_sec: int, immediate_first: bool) -> None:
     run_run_sequence_schedule_loop(
         schedule_stop=_schedule_stop,
         schedule_lock=_schedule_lock,
         schedule_state=_run_sequence_schedule_state,
         interval_sec=interval_sec,
-        template_body=template_body,
         immediate_first=immediate_first,
         execute_run_sequence=_execute_run_sequence,
         resolve_next_due=resolve_schedule_next_due,
@@ -1789,6 +2093,8 @@ def run_sequence():
       afterOpenDelaySec, closeTaskTimeoutSec, captureTaskTimeoutSec,
       scrollMode（server=本机 Quartz 滚轮 | plugin=Chrome 插件 DOM 滚动）,
       scrollTickPx（仅插件模式：每「行」像素，默认 72）
+
+    请求 JSON 可与定时任务 templateBody 合并：未传的字段沿用已持久化的调度参数，传了的字段覆盖。
     """
     body = request.get_json(silent=True) or {}
     payload, status = _execute_run_sequence(body)
@@ -1798,7 +2104,8 @@ def run_sequence():
 @app.post("/run-sequence/now")
 def run_sequence_now():
     """
-    立即执行一轮 run-sequence（请求体与 POST /run-sequence 相同）。
+    立即执行一轮 run-sequence；请求体与 POST /run-sequence 相同。
+    空对象或未传的键会静默合并当前定时任务的 templateBody（与调度页「当前」一致），显式传入的键仍优先覆盖。
     成功且当前有定时任务在跑时，将下次自动执行推迟到「此刻 + 间隔」。
     """
     body = request.get_json(silent=True) or {}
@@ -1843,13 +2150,7 @@ def schedule_run_sequence_start():
         body.get("immediateFirstRun", body.get("immediate_first_run")),
         default=False,
     )
-    skip_keys = (
-        "intervalSec",
-        "interval_sec",
-        "immediateFirstRun",
-        "immediate_first_run",
-    )
-    template_body = {k: v for k, v in body.items() if k not in skip_keys}
+    template_body = _merge_schedule_start_template_body(body)
 
     return jsonify(
         start_run_sequence_schedule(
@@ -1871,19 +2172,22 @@ def schedule_run_sequence_start():
 @app.patch("/schedule/run-sequence/params")
 def schedule_run_sequence_update_params():
     """
-    热更新运行中定时任务的采集参数，不重置倒计时、不重启线程。
-    支持 rounds / scrollLines / scrollTickPx / scrollMode / lineDelta 等 templateBody 字段。
-    也可传 intervalSec 更新间隔（仅更新间隔值，不影响当前 next_due_unix）。
-    immediateFirstRun 在运行中无意义，忽略。
+    更新定时任务参数并写入设置库（与是否正在运行无关）。
+    - 运行中：更新 templateBody / 间隔，不重启线程；interval 仅改元数据，不重置当前 next_due_unix。
+    - 未运行：同样持久化，供下次启动与手动 /run-sequence 合并；可写 immediateFirstRun（下次启动生效）。
+    运行中时 immediateFirstRun 仍忽略。
     """
-    with _schedule_lock:
-        if not _run_sequence_schedule_state.enabled:
-            return jsonify({"ok": False, "error": "定时任务未运行，请先启动"}), 409
-
     body = request.get_json(silent=True) or {}
     skip_keys = {"immediateFirstRun", "immediate_first_run"}
 
     with _schedule_lock:
+        if not _run_sequence_schedule_state.enabled:
+            raw_imm = body.get("immediateFirstRun", body.get("immediate_first_run"))
+            if raw_imm is not None:
+                _run_sequence_schedule_state.last_immediate = _coerce_bool(
+                    raw_imm,
+                    default=bool(_run_sequence_schedule_state.last_immediate),
+                )
         raw_interval = body.get("intervalSec", body.get("interval_sec"))
         if raw_interval is not None:
             _run_sequence_schedule_state.interval_sec = _bound_int(
@@ -1982,7 +2286,21 @@ def runtime_settings_update():
 @app.get("/settings/integrations")
 def integrations_settings_status():
     _ensure_settings_db_schema()
-    return jsonify({"ok": True, "settings": _masked_integration_settings()})
+    with _integration_settings_lock:
+        catalog_items = [catalog_entry_public(e) for e in _openai_provider_catalog]
+    return jsonify(
+        {
+            "ok": True,
+            "settings": _masked_integration_settings(),
+            "openaiCatalog": {"items": catalog_items},
+            "openaiActive": {
+                "providerId": _resolve_active_catalog_provider_id(),
+                "baseURL": str(OPENAI_BASEURL or ""),
+                "model": str(OPENAI_MODEL or ""),
+                "configured": bool(str(OPENAI_BASEURL or "").strip() and str(OPENAI_KEY or "").strip()),
+            },
+        }
+    )
 
 
 @app.post("/settings/integrations")
@@ -2000,6 +2318,165 @@ def integrations_settings_update():
         updated_at=datetime.utcnow().isoformat() + "Z",
     )
     return jsonify({"ok": True, **apply_result})
+
+
+@app.get("/settings/integrations/openai/catalog-models")
+def openai_catalog_models_list():
+    _ensure_settings_db_schema()
+    with _integration_settings_lock:
+        items = [catalog_entry_public(e) for e in _openai_provider_catalog]
+    return jsonify({"ok": True, "items": items})
+
+
+@app.post("/settings/integrations/openai/fetch-models")
+def openai_catalog_fetch_models():
+    body = request.get_json(silent=True) or {}
+    base_raw = str(body.get("baseurl") or body.get("baseURL") or "").strip()
+    key_raw = str(body.get("key") or body.get("apiKey") or "").strip()
+    if not base_raw or not key_raw:
+        return jsonify({"ok": False, "error": "baseURL 与 API Key 不能为空"}), 400
+    try:
+        models = fetch_openai_compatible_model_ids(
+            baseurl=base_raw,
+            api_key=key_raw,
+            timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        )
+    except (RuntimeError, ValueError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return jsonify({"ok": True, "models": models})
+
+
+@app.post("/settings/integrations/openai/catalog")
+def openai_catalog_add():
+    body = request.get_json(silent=True) or {}
+    base_raw = str(body.get("baseurl") or body.get("baseURL") or "").strip()
+    key_raw = str(body.get("key") or body.get("apiKey") or "").strip()
+    if not base_raw or not key_raw:
+        return jsonify({"ok": False, "error": "baseURL 与 API Key 不能为空"}), 400
+    nb = normalize_llm_baseurl(base_raw)
+    nk = normalize_catalog_key(key_raw)
+    with _integration_settings_lock:
+        was_empty = len(_openai_provider_catalog) == 0
+        for e in _openai_provider_catalog:
+            if normalize_llm_baseurl(str(e.get("baseurl") or "")) == nb and normalize_catalog_key(str(e.get("key") or "")) == nk:
+                return jsonify({"ok": False, "error": "已存在相同的 baseURL 与 API Key 组合"}), 409
+    try:
+        models = fetch_openai_compatible_model_ids(
+            baseurl=base_raw,
+            api_key=key_raw,
+            timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        )
+    except (RuntimeError, ValueError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    entry = {
+        "id": str(uuid.uuid4()),
+        "baseurl": nb,
+        "key": nk,
+        "models": models,
+        "modelsFetchedAt": _now_utc_iso(),
+    }
+    with _integration_settings_lock:
+        _openai_provider_catalog.append(entry)
+    _persist_openai_provider_catalog_to_store()
+    if was_empty and models:
+        _apply_integration_settings(
+            {
+                "openai_baseurl": nb,
+                "openai_key": nk,
+                "openai_model": str(models[0]),
+            }
+        )
+        save_settings(
+            SETTINGS_DB_PATH,
+            _snapshot_integration_settings(),
+            updated_at=_now_utc_iso(),
+        )
+    return jsonify({"ok": True, "entry": catalog_entry_public(entry)})
+
+
+@app.post("/settings/integrations/openai/active")
+def openai_catalog_set_active():
+    body = request.get_json(silent=True) or {}
+    pid = str(body.get("providerId") or "").strip()
+    model = str(body.get("model") or "").strip()
+    if not pid or not model:
+        return jsonify({"ok": False, "error": "providerId 与 model 不能为空"}), 400
+    with _integration_settings_lock:
+        ent = next((e for e in _openai_provider_catalog if str(e.get("id") or "") == pid), None)
+    if not ent:
+        return jsonify({"ok": False, "error": "未找到该网关配置"}), 404
+    mlist = ent.get("models") if isinstance(ent.get("models"), list) else []
+    if mlist and model not in [str(x) for x in mlist]:
+        return jsonify({"ok": False, "error": "所选模型不在该网关的模型列表中，请先刷新模型列表。"}), 400
+    _apply_integration_settings(
+        {
+            "openai_baseurl": str(ent.get("baseurl") or ""),
+            "openai_key": str(ent.get("key") or ""),
+            "openai_model": model,
+        }
+    )
+    save_settings(
+        SETTINGS_DB_PATH,
+        _snapshot_integration_settings(),
+        updated_at=_now_utc_iso(),
+    )
+    return jsonify(
+        {
+            "ok": True,
+            "openaiActive": {
+                "providerId": _resolve_active_catalog_provider_id(),
+                "baseURL": str(OPENAI_BASEURL or ""),
+                "model": str(OPENAI_MODEL or ""),
+            },
+        }
+    )
+
+
+@app.post("/settings/integrations/openai/catalog/<eid>/refresh-models")
+def openai_catalog_refresh_models(eid: str):
+    eid = str(eid or "").strip()
+    if not eid:
+        return jsonify({"ok": False, "error": "缺少 id"}), 400
+    with _integration_settings_lock:
+        ent = next((e for e in _openai_provider_catalog if str(e.get("id") or "") == eid), None)
+    if not ent:
+        return jsonify({"ok": False, "error": "未找到该网关配置"}), 404
+    try:
+        models = fetch_openai_compatible_model_ids(
+            baseurl=str(ent.get("baseurl") or ""),
+            api_key=str(ent.get("key") or ""),
+            timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        )
+    except (RuntimeError, ValueError) as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    ent = dict(ent)
+    ent["models"] = models
+    ent["modelsFetchedAt"] = _now_utc_iso()
+    with _integration_settings_lock:
+        for i, e in enumerate(_openai_provider_catalog):
+            if str(e.get("id") or "") == eid:
+                _openai_provider_catalog[i] = ent
+                break
+    _persist_openai_provider_catalog_to_store()
+    return jsonify({"ok": True, "entry": catalog_entry_public(ent)})
+
+
+@app.delete("/settings/integrations/openai/catalog/<eid>")
+def openai_catalog_delete(eid: str):
+    eid = str(eid or "").strip()
+    if not eid:
+        return jsonify({"ok": False, "error": "缺少 id"}), 400
+    active_before = _resolve_active_catalog_provider_id()
+    with _integration_settings_lock:
+        new_list = [e for e in _openai_provider_catalog if str(e.get("id") or "") != eid]
+        if len(new_list) == len(_openai_provider_catalog):
+            return jsonify({"ok": False, "error": "未找到该网关配置"}), 404
+        _openai_provider_catalog.clear()
+        _openai_provider_catalog.extend(new_list)
+    _persist_openai_provider_catalog_to_store()
+    if active_before == eid:
+        _reconcile_active_llm_after_catalog_change()
+    return jsonify({"ok": True})
 
 
 @app.get("/settings/analysis-prompt")
@@ -2118,34 +2595,20 @@ def api_version():
 
 @app.post("/analysis/run-latest")
 def run_latest_analysis():
+    """与定时调度相同：从全局未分析队列按字/条数预算选取一批，而非仅「最新 ingest 批次」。"""
     _ensure_analysis_schedule_started()
-    latest = _load_latest_ingest_batch_for_analysis(only_unanalyzed=True)
-    if latest is None:
-        return jsonify({"ok": False, "error": "暂无可分析的未分析推文；请先抓取上传新数据。"}), 404
-
-    rows = latest.get("rows") or []
-    if not rows:
+    result = _run_pending_analysis_once()
+    status = str(result.get("analysisStatus") or "")
+    if status == "idle":
         return jsonify(
             {
                 "ok": False,
-                "error": "最近一次数据批次里的推文都已经分析过，或没有可分析内容。",
-                "ingestBatchId": latest.get("ingest_batch_id"),
+                "error": str(result.get("message") or "暂无未分析推文"),
+                **{k: v for k, v in result.items() if k not in ("ok", "message")},
             }
-        ), 400
-
-    result = analyze_ingest_batch(
-        latest.get("metadata") or {},
-        rows,
-        int(latest.get("ingest_batch_id") or 0),
-    )
-    status_code = 200 if result.get("analysisStatus") == "success" else 502
-    return jsonify(
-        {
-            "ok": result.get("analysisStatus") == "success",
-            "ingestBatchId": int(latest.get("ingest_batch_id") or 0),
-            **result,
-        }
-    ), status_code
+        ), 404
+    status_code = 200 if result.get("ok") else 502
+    return jsonify({"ok": bool(result.get("ok")), **result}), status_code
 
 
 @app.post("/analysis/push-latest-telegram")
@@ -2185,12 +2648,194 @@ def push_latest_analysis_to_telegram():
     )
 
 
+@app.get("/analysis/publish/airdrop-saved")
+def analysis_publish_airdrop_saved():
+    """读取服务端为某次分析 run 保存的热度筛选与推文草稿（独立 SQLite，与端口/浏览器无关）。"""
+    _ensure_airdrop_publish_db_schema()
+    run_id = int(request.args.get("analysisRunId") or request.args.get("analysis_run_id") or 0)
+    if run_id <= 0:
+        return jsonify({"ok": False, "error": "缺少有效的 analysis_run_id"}), 400
+    st = load_airdrop_publish_state_repo(AIRDROP_PUBLISH_DB_PATH, analysis_run_id=run_id)
+    if st is None:
+        return jsonify(
+            {
+                "ok": True,
+                "analysisRunId": run_id,
+                "rank": None,
+                "draft": None,
+                "updated_at": None,
+                "postedToXAt": None,
+            }
+        )
+    rank = st.get("rank") or {}
+    draft = st.get("draft") or {}
+    posted_raw = str(st.get("posted_to_x_at") or "").strip()
+    posted_to_x = posted_raw or None
+    if not rank.get("selected_items"):
+        rank = None
+    if not (str(draft.get("full_text") or "").strip() or draft.get("main_tweet") or draft.get("thread") or draft.get("hashtags_line")):
+        draft = None
+    return jsonify(
+        {
+            "ok": True,
+            "analysisRunId": run_id,
+            "rank": rank,
+            "draft": draft,
+            "updated_at": st.get("updated_at"),
+            "postedToXAt": posted_to_x,
+        }
+    )
+
+
+@app.post("/analysis/publish/airdrop-save-draft")
+def analysis_publish_airdrop_save_draft():
+    """仅保存用户编辑后的推文正文（不写 LLM），与 analysisRunId 绑定。"""
+    body = request.get_json(silent=True) or {}
+    run_id = int(body.get("analysisRunId") or body.get("analysis_run_id") or 0)
+    if run_id <= 0:
+        return jsonify({"ok": False, "error": "缺少有效的 analysisRunId"}), 400
+    draft_raw = body.get("draft")
+    if not isinstance(draft_raw, dict):
+        return jsonify({"ok": False, "error": "请求体需包含 draft 对象"}), 400
+    _ensure_airdrop_publish_db_schema()
+    draft_st = _airdrop_draft_payload_for_store(draft_raw)
+    upsert_airdrop_publish_state_repo(
+        AIRDROP_PUBLISH_DB_PATH,
+        analysis_run_id=run_id,
+        draft=draft_st,
+        clear_draft=False,
+        updated_at=_airdrop_publish_now_iso(),
+    )
+    return jsonify({"ok": True, "analysisRunId": run_id, "draft": draft_st})
+
+
+@app.post("/analysis/publish/airdrop-mark-posted")
+def analysis_publish_airdrop_mark_posted():
+    """记录用户已点击「Post to X」（打开 intent 发帖页），用于展示「已发布」印章。"""
+    body = request.get_json(silent=True) or {}
+    run_id = int(body.get("analysisRunId") or body.get("analysis_run_id") or 0)
+    if run_id <= 0:
+        return jsonify({"ok": False, "error": "缺少有效的 analysisRunId"}), 400
+    now = _airdrop_publish_now_iso()
+    _ensure_airdrop_publish_db_schema()
+    upsert_airdrop_publish_state_repo(
+        AIRDROP_PUBLISH_DB_PATH,
+        analysis_run_id=run_id,
+        posted_to_x_at=now,
+        updated_at=now,
+    )
+    box = load_airdrop_publish_state_repo(AIRDROP_PUBLISH_DB_PATH, analysis_run_id=run_id)
+    posted = str((box or {}).get("posted_to_x_at") or now).strip()
+    return jsonify({"ok": True, "analysisRunId": run_id, "postedToXAt": posted})
+
+
+@app.get("/analysis/publish/airdrop-posted-map")
+def analysis_publish_airdrop_posted_map():
+    """批量查询若干次分析是否已记录 Post to X，供列表页印章一次性渲染。"""
+    raw = request.args.get("run_ids") or request.args.get("run_ids[]") or ""
+    parts = [p.strip() for p in raw.replace(",", " ").split() if p.strip().isdigit()]
+    ids = [int(p) for p in parts[:120]]
+    if not ids:
+        return jsonify({"ok": True, "postedMap": {}})
+    _ensure_airdrop_publish_db_schema()
+    m = list_airdrop_posted_to_x_at_repo(AIRDROP_PUBLISH_DB_PATH, analysis_run_ids=ids)
+    return jsonify({"ok": True, "postedMap": {str(k): v for k, v in m.items()}})
+
+
+@app.post("/analysis/publish/airdrop-rank")
+def analysis_publish_airdrop_rank():
+    """阶段 A：全量 airdrop_watchlist 送 LLM 做热度排序与建议条数（1～3）。"""
+    if not _llm_integration_ready():
+        return jsonify({"ok": False, "error": "请先在设置中配置 LLM（Base URL + API Key）。"}), 400
+    body = request.get_json(silent=True) or {}
+    run_id = int(body.get("analysisRunId") or body.get("analysis_run_id") or 0)
+    if run_id <= 0:
+        return jsonify({"ok": False, "error": "缺少有效的 analysisRunId"}), 400
+    row = load_analysis_run_by_id_repo(
+        ANALYSIS_DB_PATH,
+        run_id=run_id,
+        ensure_schema=_ensure_analysis_db_schema,
+    )
+    if row is None:
+        return jsonify({"ok": False, "error": "分析记录不存在。"}), 404
+    if str(row["status"] or "").strip() != "success":
+        return jsonify({"ok": False, "error": "仅支持分析状态为 success 的记录。"}), 400
+    watch, summary = _parse_airdrop_watchlist_from_analysis_row(row)
+    if not watch:
+        return jsonify({"ok": False, "error": "该次分析没有空投观察条目。"}), 404
+    cleaned = sanitize_airdrop_watchlist(watch)
+    if not cleaned:
+        return jsonify({"ok": False, "error": "空投观察条目为空或无法解析。"}), 404
+    user_msg = build_airdrop_rank_user_message(airdrop_watchlist=cleaned, executive_summary=summary)
+    try:
+        parsed, _raw = _call_publish_json_llm(AIRDROP_RANK_SYSTEM, user_msg, temperature=0.28)
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    applied = apply_airdrop_rank_response(parsed, original_watchlist=cleaned)
+    clear_draft = bool(body.get("clearDraft") or body.get("clear_draft"))
+    _ensure_airdrop_publish_db_schema()
+    upsert_airdrop_publish_state_repo(
+        AIRDROP_PUBLISH_DB_PATH,
+        analysis_run_id=run_id,
+        rank=_airdrop_rank_payload_for_store(applied),
+        clear_draft=clear_draft,
+        updated_at=_airdrop_publish_now_iso(),
+    )
+    box = load_airdrop_publish_state_repo(AIRDROP_PUBLISH_DB_PATH, analysis_run_id=run_id)
+    saved_draft = (box or {}).get("draft") or {}
+    return jsonify({"ok": True, "analysisRunId": run_id, **applied, "savedDraft": saved_draft})
+
+
+@app.post("/analysis/publish/airdrop-draft")
+def analysis_publish_airdrop_draft():
+    """阶段 B：将阶段 A 选中的条目生成适合发 X 的中文文案（JSON）。"""
+    if not _llm_integration_ready():
+        return jsonify({"ok": False, "error": "请先在设置中配置 LLM（Base URL + API Key）。"}), 400
+    body = request.get_json(silent=True) or {}
+    run_id = int(body.get("analysisRunId") or body.get("analysis_run_id") or 0)
+    if run_id <= 0:
+        return jsonify({"ok": False, "error": "缺少有效的 analysisRunId，无法保存推文草稿。"}), 400
+    selected = body.get("selectedItems") if isinstance(body.get("selectedItems"), list) else body.get("selected_items")
+    if not isinstance(selected, list) or not selected:
+        return jsonify({"ok": False, "error": "请求体需包含非空数组 selectedItems。"}), 400
+    cleaned = sanitize_airdrop_watchlist([x for x in selected if isinstance(x, dict)])
+    if not cleaned:
+        return jsonify({"ok": False, "error": "selectedItems 中没有有效对象。"}), 400
+    if len(cleaned) > 3:
+        cleaned = cleaned[:3]
+    user_msg = build_airdrop_draft_user_message(selected_items=cleaned)
+    try:
+        parsed, _raw = _call_publish_json_llm(AIRDROP_DRAFT_SYSTEM, user_msg, temperature=0.52)
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    draft = apply_airdrop_draft_response(parsed)
+    if not draft.get("main_tweet"):
+        return jsonify({"ok": False, "error": "模型未返回 main_tweet，请重试或换模型。"}), 502
+    draft_st = _airdrop_draft_payload_for_store(draft)
+    _ensure_airdrop_publish_db_schema()
+    upsert_airdrop_publish_state_repo(
+        AIRDROP_PUBLISH_DB_PATH,
+        analysis_run_id=run_id,
+        draft=draft_st,
+        clear_draft=False,
+        updated_at=_airdrop_publish_now_iso(),
+    )
+    return jsonify({"ok": True, "analysisRunId": run_id, **draft})
+
+
+def _quiet_werkzeug_success_access_log() -> None:
+    """关闭开发服务器对每个成功请求的 INFO 访问行，终端只保留 WARNING+ 与自定义错误块。"""
+    for name in ("werkzeug", "werkzeug.serving"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
 if __name__ == "__main__":
     dev_reload = "--reload" in sys.argv
     if (not dev_reload) or _is_reloader_child_process():
         _ensure_analysis_schedule_started()
         _restore_run_sequence_schedule_from_store()
     port = int(HTTP_LISTEN_PORT)
+    _quiet_werkzeug_success_access_log()
     app.run(
         host="127.0.0.1",
         port=port,

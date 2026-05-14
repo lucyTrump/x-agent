@@ -139,6 +139,87 @@ def call_analysis_model_with_fallback(
     raise RuntimeError(f"所有 provider 均调用失败：{'; '.join(errors)}")
 
 
+def _call_single_json_chat_completion(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    openai_baseurl: str,
+    openai_key: str,
+    openai_model: str,
+    analysis_timeout_sec: int,
+    temperature: float,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+) -> Tuple[Dict[str, Any], str]:
+    """OpenAI-compatible chat/completions，强制 JSON 对象输出；不做分析报告字段归一化。"""
+    if not openai_baseurl or not openai_key:
+        raise RuntimeError("缺少 OPENAI_BASEURL 或 OPENAI_KEY，无法调用模型")
+    endpoint = f"{openai_baseurl}/v1/chat/completions"
+    body: Dict[str, Any] = {
+        "model": openai_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": float(temperature),
+        "response_format": {"type": "json_object"},
+    }
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib_request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {openai_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=max(5, int(analysis_timeout_sec))) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"模型调用失败 HTTP {exc.code}: {detail[:500]}") from exc
+    except urllib_error.URLError as exc:
+        raise RuntimeError(f"模型调用失败: {exc}") from exc
+
+    raw_text = extract_chat_message_text(payload)
+    try:
+        parsed = json.loads(strip_json_fence(raw_text) or "{}")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"模型返回非合法 JSON：{exc}") from exc
+    if not isinstance(parsed, dict):
+        raise RuntimeError("模型返回的 JSON 顶层须为对象")
+    return parsed, raw_text
+
+
+def call_json_chat_completion_with_fallback(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    providers: List[Dict[str, str]],
+    analysis_timeout_sec: int,
+    temperature: float = 0.35,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+) -> Tuple[Dict[str, Any], str]:
+    """依次尝试 providers；返回 (dict, raw_text)。"""
+    errors: List[str] = []
+    for i, p in enumerate(providers):
+        try:
+            return _call_single_json_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                openai_baseurl=str((p or {}).get("baseurl") or "").strip(),
+                openai_key=str((p or {}).get("key") or "").strip(),
+                openai_model=str((p or {}).get("model") or "").strip(),
+                analysis_timeout_sec=analysis_timeout_sec,
+                temperature=temperature,
+                urlopen=urlopen,
+            )
+        except RuntimeError as exc:
+            errors.append(f"provider[{i}]({p.get('model', '')}): {exc}")
+    raise RuntimeError(f"所有 provider 均调用失败：{'; '.join(errors)}")
+
+
 def telegram_api_request(
     *,
     bot_token: str,

@@ -27,7 +27,6 @@ class AppConfig:
     openai_baseurl: str
     openai_key: str
     openai_model: str
-    openai_providers: str
     analysis_timeout_sec: int
     analysis_max_tweets_hard: int
     analysis_max_chars: int
@@ -67,8 +66,7 @@ def load_app_config(base_dir: Path) -> AppConfig:
         openai_baseurl="",
         openai_key="",
         openai_model="gpt-5.5",
-        openai_providers="",
-        analysis_timeout_sec=120,
+        analysis_timeout_sec=1200,
         analysis_max_tweets_hard=200,
         analysis_max_chars=12_000,
         analysis_trigger_min_tweets=20,

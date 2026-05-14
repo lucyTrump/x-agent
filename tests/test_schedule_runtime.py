@@ -46,6 +46,7 @@ class ScheduleRuntimeTest(unittest.TestCase):
         stop = threading.Event()
         lock = threading.Lock()
         state = RunSequenceScheduleState(next_due_unix=25.0)
+        state.template_body = {"rounds": 1}
         logs = []
         executions = []
 
@@ -54,7 +55,6 @@ class ScheduleRuntimeTest(unittest.TestCase):
             schedule_lock=lock,
             schedule_state=state,
             interval_sec=60,
-            template_body={"rounds": 1},
             immediate_first=True,
             execute_run_sequence=lambda payload: executions.append(payload) or ({"ok": False, "error": "boom"}, 500),
             resolve_next_due=lambda now, interval_sec: now + interval_sec,
@@ -73,6 +73,7 @@ class ScheduleRuntimeTest(unittest.TestCase):
         stop = _StopAfterFirstWait()
         lock = threading.Lock()
         state = RunSequenceScheduleState(next_due_unix=100.0, enabled=True)
+        state.template_body = {"rounds": 1}
         persisted = []
 
         run_run_sequence_schedule_loop(
@@ -80,7 +81,6 @@ class ScheduleRuntimeTest(unittest.TestCase):
             schedule_lock=lock,
             schedule_state=state,
             interval_sec=60,
-            template_body={"rounds": 1},
             immediate_first=False,
             execute_run_sequence=lambda payload: ({"ok": True}, 200),
             resolve_next_due=lambda now, interval_sec: now + interval_sec,

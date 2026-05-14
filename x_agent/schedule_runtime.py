@@ -25,7 +25,6 @@ def run_run_sequence_schedule_loop(
     schedule_lock: Any,
     schedule_state: Any,
     interval_sec: int,
-    template_body: Dict[str, Any],
     immediate_first: bool,
     execute_run_sequence: Callable[[Dict[str, Any]], Any],
     resolve_next_due: Callable[[float, int], float],
@@ -59,9 +58,10 @@ def run_run_sequence_schedule_loop(
         try:
             with schedule_lock:
                 schedule_state.is_collecting = True
+                run_body = dict(schedule_state.template_body)
             if persist_state is not None:
                 persist_state()
-            payload, status = execute_run_sequence(dict(template_body))
+            payload, status = execute_run_sequence(run_body)
             ts = now_local_text()
             ok = payload.get("ok")
             error_text = "" if ok else str(payload.get("error") or payload)
@@ -192,7 +192,7 @@ def start_run_sequence_schedule(
     immediate_first: bool,
     template_body: Dict[str, Any],
     thread_factory: Callable[..., Any],
-    schedule_loop: Callable[[int, Dict[str, Any], bool], None],
+    schedule_loop: Callable[[int, bool], None],
     resolve_start_due: Callable[[float, int, bool], float],
     utc_iso_from_timestamp: Callable[[float], str],
     explicit_next_due_unix: Optional[float] = None,
@@ -221,7 +221,7 @@ def start_run_sequence_schedule(
         schedule_stop.clear()
         schedule_state.thread = thread_factory(
             target=schedule_loop,
-            args=(interval_sec, template_body, immediate_first),
+            args=(interval_sec, immediate_first),
             name="run-sequence-schedule",
             daemon=True,
         )
