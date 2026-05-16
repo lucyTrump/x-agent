@@ -20,6 +20,17 @@ def build_analysis_user_prompt(input_payload: Dict[str, Any]) -> str:
     return render_user_prompt(str(default_profile().get("userTemplate") or ""), input_payload)
 
 
+def _sanitize_remote_error_detail(text: str) -> str:
+    masked = text or ""
+    masked = re.sub(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\",}]+", r"\1***", masked)
+    masked = re.sub(
+        r'(?i)(["\']?(?:api_?key|openai_key|key|token|secret|password)["\']?\s*[:=]\s*["\']?)[^"\'\s,}]+',
+        r"\1***",
+        masked,
+    )
+    return masked
+
+
 def extract_chat_message_text(payload: Dict[str, Any]) -> str:
     choices = payload.get("choices") or []
     if not choices:
@@ -35,6 +46,58 @@ def extract_chat_message_text(payload: Dict[str, Any]) -> str:
                 parts.append(str(item.get("text") or ""))
         return "\n".join(part for part in parts if part).strip()
     return ""
+
+
+def ping_openai_compatible_chat(
+    *,
+    openai_baseurl: str,
+    openai_key: str,
+    openai_model: str,
+    timeout_sec: int,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+) -> str:
+    """对 OpenAI 兼容网关发起一次极简 chat/completions，用于连通性自检（不要求 JSON 模式）。"""
+    base = str(openai_baseurl or "").strip()
+    key = str(openai_key or "").strip()
+    model = str(openai_model or "").strip()
+    if not base or not key or not model:
+        raise RuntimeError("缺少 baseURL、API Key 或 model")
+    endpoint = f"{base}/v1/chat/completions"
+    body: Dict[str, Any] = {
+        "model": model,
+        "messages": [{"role": "user", "content": "Reply with one word: pong"}],
+        "max_tokens": 16,
+        "temperature": 0,
+    }
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib_request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        request_timeout = max(5, int(timeout_sec))
+        with urlopen(req, timeout=request_timeout) as resp:
+            raw_response = resp.read().decode("utf-8", errors="replace")
+        payload = json.loads(raw_response)
+    except urllib_error.HTTPError as exc:
+        detail = _sanitize_remote_error_detail(exc.read().decode("utf-8", errors="ignore"))
+        raise RuntimeError(f"模型调用失败 HTTP {exc.code}: {detail[:500]}") from exc
+    except urllib_error.URLError as exc:
+        raise RuntimeError(f"模型调用失败: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"模型响应不是合法 JSON：{exc}") from exc
+    except ValueError as exc:
+        raise RuntimeError(f"模型调用参数无效: {exc}") from exc
+
+    raw_text = extract_chat_message_text(payload)
+    if not raw_text:
+        raise RuntimeError("模型返回空内容")
+    return raw_text
 
 
 def strip_json_fence(text: str) -> str:

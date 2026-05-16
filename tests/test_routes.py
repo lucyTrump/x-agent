@@ -682,6 +682,82 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertEqual(app.OPENAI_BASEURL, 'https://gate.test')
         self.assertEqual(app.OPENAI_KEY, 'secret-key')
 
+    def test_openai_test_model_endpoint(self) -> None:
+        from unittest.mock import patch
+
+        app._load_openai_provider_catalog_from_store([])
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['alpha', 'beta']):
+            r1 = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://gate.test', 'key': 'secret-key'},
+            )
+        pid = r1.get_json()['entry']['id']
+        with patch.object(app, 'ping_openai_compatible_chat_client', return_value='pong'):
+            r2 = self.client.post(
+                '/settings/integrations/openai/test-model',
+                json={'providerId': pid, 'model': 'beta'},
+            )
+        self.assertEqual(r2.status_code, 200, r2.get_json())
+        j = r2.get_json()
+        self.assertTrue(j['ok'])
+        self.assertIn('pong', j['snippet'])
+
+    def test_openai_catalog_refresh_reconciles_active_model(self) -> None:
+        from unittest.mock import patch
+
+        app._load_openai_provider_catalog_from_store([])
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['alpha', 'beta']):
+            r1 = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://gate.test', 'key': 'secret-key'},
+            )
+        pid = r1.get_json()['entry']['id']
+        self.client.post('/settings/integrations/openai/active', json={'providerId': pid, 'model': 'beta'})
+        self.assertEqual(app.OPENAI_MODEL, 'beta')
+
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['gamma']):
+            r2 = self.client.post(f'/settings/integrations/openai/catalog/{pid}/refresh-models')
+
+        self.assertEqual(r2.status_code, 200, r2.get_json())
+        self.assertEqual(app.OPENAI_MODEL, 'gamma')
+        self.assertEqual(r2.get_json()['openaiActive']['model'], 'gamma')
+
+    def test_http_error_log_masks_sensitive_request_and_response_fields(self) -> None:
+        body = '{"key":"secret-key","telegram_bot_token":"bot-token","nested":{"apiKey":"nested-key"}}'
+        with app.app.test_request_context('/settings/integrations/openai/catalog', method='POST', data=body):
+            masked_request = app._http_error_log_request_body()
+            response = app.Response('{"ok": false, "error": "Authorization: Bearer abc.secret.token"}')
+            masked_response = app._http_error_log_response_body(response)
+
+        self.assertNotIn('secret-key', masked_request)
+        self.assertNotIn('bot-token', masked_request)
+        self.assertNotIn('nested-key', masked_request)
+        self.assertNotIn('abc.secret.token', masked_response)
+        self.assertIn('***', masked_request)
+        self.assertIn('***', masked_response)
+
+    def test_unsafe_local_api_rejects_cross_site_origin(self) -> None:
+        response = self.client.post(
+            '/settings/integrations/openai/catalog',
+            json={'baseurl': 'https://gate.test', 'key': 'secret-key'},
+            headers={'Origin': 'https://evil.example'},
+        )
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(response.get_json()['ok'])
+
+    def test_unsafe_local_api_allows_same_origin(self) -> None:
+        from unittest.mock import patch
+
+        with patch.object(app, 'fetch_openai_compatible_model_ids', return_value=['m1']):
+            response = self.client.post(
+                '/settings/integrations/openai/catalog',
+                json={'baseurl': 'https://gate.test', 'key': 'secret-key'},
+                headers={'Origin': 'http://localhost'},
+            )
+
+        self.assertEqual(response.status_code, 200, response.get_json())
+
 
 if __name__ == '__main__':
     unittest.main()

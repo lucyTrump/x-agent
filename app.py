@@ -18,7 +18,17 @@ from typing import Any, Dict, List, Optional, Tuple
 from bs4 import BeautifulSoup, Tag
 from flask import Flask, jsonify, request, Response
 from flask_sock import Sock
-from x_agent.analysis_clients import build_analysis_system_prompt, build_analysis_user_prompt, call_analysis_model as call_analysis_model_client, call_analysis_model_with_fallback as call_analysis_model_with_fallback_client, call_json_chat_completion_with_fallback as call_json_chat_completion_with_fallback_client, normalize_analysis_report, push_analysis_to_telegram as push_analysis_to_telegram_client, telegram_api_request as telegram_api_request_client
+from x_agent.analysis_clients import (
+    build_analysis_system_prompt,
+    build_analysis_user_prompt,
+    call_analysis_model as call_analysis_model_client,
+    call_analysis_model_with_fallback as call_analysis_model_with_fallback_client,
+    call_json_chat_completion_with_fallback as call_json_chat_completion_with_fallback_client,
+    normalize_analysis_report,
+    ping_openai_compatible_chat as ping_openai_compatible_chat_client,
+    push_analysis_to_telegram as push_analysis_to_telegram_client,
+    telegram_api_request as telegram_api_request_client,
+)
 from x_agent.analysis_prompt_template import (
     ANALYSIS_PROMPT_PACK_SETTINGS_KEY,
     SAMPLE_INPUT_PAYLOAD,
@@ -102,14 +112,63 @@ sock = Sock(app)
 _HTTP_ERROR_LOG_MAX_CHARS = 512_000
 
 
+_HTTP_ERROR_LOG_SENSITIVE_KEYS = {
+    "authorization",
+    "apikey",
+    "api_key",
+    "key",
+    "openai_key",
+    "password",
+    "secret",
+    "telegram_bot_token",
+    "token",
+}
+
+
+def _mask_sensitive_log_value(value: Any) -> Any:
+    if isinstance(value, dict):
+        masked: Dict[str, Any] = {}
+        for k, v in value.items():
+            key = str(k)
+            if key.lower() in _HTTP_ERROR_LOG_SENSITIVE_KEYS or any(part in key.lower() for part in ("token", "secret", "password")):
+                masked[key] = SENSITIVE_MASK
+            else:
+                masked[key] = _mask_sensitive_log_value(v)
+        return masked
+    if isinstance(value, list):
+        return [_mask_sensitive_log_value(v) for v in value]
+    return value
+
+
+def _mask_sensitive_log_text(raw: str) -> str:
+    text = raw or ""
+    try:
+        parsed = json.loads(text)
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if isinstance(parsed, (dict, list)):
+        text = json.dumps(_mask_sensitive_log_value(parsed), ensure_ascii=False)
+    text = re.sub(r"(?i)(Authorization\s*:\s*Bearer\s+)[^\s\",}]+", rf"\1{SENSITIVE_MASK}", text)
+    text = re.sub(
+        r'(?i)(["\']?(?:api_?key|openai_key|key|token|secret|password|telegram_bot_token)["\']?\s*[:=]\s*["\']?)[^"\'\s,}]+',
+        rf"\1{SENSITIVE_MASK}",
+        text,
+    )
+    return text
+
+
+def _truncate_http_error_log_text(raw: str) -> str:
+    if len(raw) > _HTTP_ERROR_LOG_MAX_CHARS:
+        return raw[:_HTTP_ERROR_LOG_MAX_CHARS] + f"\n... [truncated, total {len(raw)} chars]"
+    return raw or "(empty)"
+
+
 def _http_error_log_request_body() -> str:
     try:
         raw = request.get_data(as_text=True)
     except Exception as exc:  # noqa: BLE001
         return f"<request body unreadable: {exc}>"
-    if len(raw) > _HTTP_ERROR_LOG_MAX_CHARS:
-        return raw[:_HTTP_ERROR_LOG_MAX_CHARS] + f"\n... [truncated, total {len(raw)} chars]"
-    return raw or "(empty)"
+    return _truncate_http_error_log_text(_mask_sensitive_log_text(raw))
 
 
 def _http_error_log_response_body(response: Response) -> str:
@@ -117,9 +176,41 @@ def _http_error_log_response_body(response: Response) -> str:
         raw = response.get_data(as_text=True)
     except Exception as exc:  # noqa: BLE001
         return f"<response body unreadable: {exc}>"
-    if len(raw) > _HTTP_ERROR_LOG_MAX_CHARS:
-        return raw[:_HTTP_ERROR_LOG_MAX_CHARS] + f"\n... [truncated, total {len(raw)} chars]"
-    return raw or "(empty)"
+    return _truncate_http_error_log_text(_mask_sensitive_log_text(raw))
+
+
+_UNSAFE_LOCAL_API_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_ALLOWED_LOCAL_ORIGIN_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def _is_allowed_local_origin_header(value: str) -> bool:
+    origin = str(value or "").strip()
+    if not origin:
+        return True
+    if origin.startswith("chrome-extension://"):
+        return True
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(origin)
+    except Exception:  # noqa: BLE001
+        return False
+    if parsed.scheme not in {"http", "https"}:
+        return False
+    return str(parsed.hostname or "").lower() in _ALLOWED_LOCAL_ORIGIN_HOSTS
+
+
+@app.before_request
+def _reject_cross_site_unsafe_local_api_requests():
+    if request.method not in _UNSAFE_LOCAL_API_METHODS:
+        return None
+    origin = request.headers.get("Origin", "")
+    referer = request.headers.get("Referer", "")
+    if origin and not _is_allowed_local_origin_header(origin):
+        return jsonify({"ok": False, "error": "拒绝非本机页面发起的本地 API 请求"}), 403
+    if not origin and referer and not _is_allowed_local_origin_header(referer):
+        return jsonify({"ok": False, "error": "拒绝非本机页面发起的本地 API 请求"}), 403
+    return None
 
 
 @app.after_request
@@ -2356,7 +2447,6 @@ def openai_catalog_add():
     nb = normalize_llm_baseurl(base_raw)
     nk = normalize_catalog_key(key_raw)
     with _integration_settings_lock:
-        was_empty = len(_openai_provider_catalog) == 0
         for e in _openai_provider_catalog:
             if normalize_llm_baseurl(str(e.get("baseurl") or "")) == nb and normalize_catalog_key(str(e.get("key") or "")) == nk:
                 return jsonify({"ok": False, "error": "已存在相同的 baseURL 与 API Key 组合"}), 409
@@ -2376,6 +2466,10 @@ def openai_catalog_add():
         "modelsFetchedAt": _now_utc_iso(),
     }
     with _integration_settings_lock:
+        was_empty = len(_openai_provider_catalog) == 0
+        for e in _openai_provider_catalog:
+            if normalize_llm_baseurl(str(e.get("baseurl") or "")) == nb and normalize_catalog_key(str(e.get("key") or "")) == nk:
+                return jsonify({"ok": False, "error": "已存在相同的 baseURL 与 API Key 组合"}), 409
         _openai_provider_catalog.append(entry)
     _persist_openai_provider_catalog_to_store()
     if was_empty and models:
@@ -2432,6 +2526,36 @@ def openai_catalog_set_active():
     )
 
 
+@app.post("/settings/integrations/openai/test-model")
+def openai_catalog_test_model():
+    body = request.get_json(silent=True) or {}
+    pid = str(body.get("providerId") or "").strip()
+    model = str(body.get("model") or "").strip()
+    if not pid or not model:
+        return jsonify({"ok": False, "error": "providerId 与 model 不能为空"}), 400
+    with _integration_settings_lock:
+        ent = next((e for e in _openai_provider_catalog if str(e.get("id") or "") == pid), None)
+    if not ent:
+        return jsonify({"ok": False, "error": "未找到该网关配置"}), 404
+    mlist = ent.get("models") if isinstance(ent.get("models"), list) else []
+    if mlist and model not in [str(x) for x in mlist]:
+        return jsonify({"ok": False, "error": "所选模型不在该网关的模型列表中，请先刷新模型列表。"}), 400
+    base = str(ent.get("baseurl") or "").strip()
+    key = str(ent.get("key") or "").strip()
+    if not base or not key:
+        return jsonify({"ok": False, "error": "网关缺少 baseURL 或 Key"}), 500
+    try:
+        snippet = ping_openai_compatible_chat_client(
+            openai_baseurl=base,
+            openai_key=key,
+            openai_model=model,
+            timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        )
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    return jsonify({"ok": True, "snippet": snippet[:240]})
+
+
 @app.post("/settings/integrations/openai/catalog/<eid>/refresh-models")
 def openai_catalog_refresh_models(eid: str):
     eid = str(eid or "").strip()
@@ -2452,13 +2576,39 @@ def openai_catalog_refresh_models(eid: str):
     ent = dict(ent)
     ent["models"] = models
     ent["modelsFetchedAt"] = _now_utc_iso()
+    active_before = _resolve_active_catalog_provider_id()
+    openai_active: Optional[Dict[str, str]] = None
     with _integration_settings_lock:
         for i, e in enumerate(_openai_provider_catalog):
             if str(e.get("id") or "") == eid:
                 _openai_provider_catalog[i] = ent
                 break
     _persist_openai_provider_catalog_to_store()
-    return jsonify({"ok": True, "entry": catalog_entry_public(ent)})
+    if active_before == eid:
+        current_model = str(OPENAI_MODEL or "")
+        clean_models = [str(m) for m in models if str(m).strip()]
+        if clean_models and current_model not in clean_models:
+            _apply_integration_settings(
+                {
+                    "openai_baseurl": str(ent.get("baseurl") or ""),
+                    "openai_key": str(ent.get("key") or ""),
+                    "openai_model": clean_models[0],
+                }
+            )
+            save_settings(
+                SETTINGS_DB_PATH,
+                _snapshot_integration_settings(),
+                updated_at=_now_utc_iso(),
+            )
+        openai_active = {
+            "providerId": _resolve_active_catalog_provider_id(),
+            "baseURL": str(OPENAI_BASEURL or ""),
+            "model": str(OPENAI_MODEL or ""),
+        }
+    payload = {"ok": True, "entry": catalog_entry_public(ent)}
+    if openai_active is not None:
+        payload["openaiActive"] = openai_active
+    return jsonify(payload)
 
 
 @app.delete("/settings/integrations/openai/catalog/<eid>")

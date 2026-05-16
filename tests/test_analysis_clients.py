@@ -3,7 +3,14 @@ import json
 import unittest
 from urllib import error as urllib_error
 
-from x_agent.analysis_clients import call_analysis_model, normalize_analysis_report, push_analysis_to_telegram, resolve_telegram_chat_id, strip_json_fence
+from x_agent.analysis_clients import (
+    call_analysis_model,
+    normalize_analysis_report,
+    ping_openai_compatible_chat,
+    push_analysis_to_telegram,
+    resolve_telegram_chat_id,
+    strip_json_fence,
+)
 
 
 class _FakeResponse:
@@ -52,6 +59,67 @@ class AnalysisClientsTest(unittest.TestCase):
         self.assertEqual(report["executive_summary"], "ok")
         self.assertEqual(report["key_narratives"], [])
         self.assertIn("executive_summary", raw_text)
+
+    def test_ping_openai_compatible_chat_returns_trimmed_content(self) -> None:
+        def fake_urlopen(req, timeout=0):
+            self.assertIn("/v1/chat/completions", req.full_url)
+            return _FakeResponse(
+                {
+                    "choices": [
+                        {"message": {"content": "pong"}},
+                    ]
+                }
+            )
+
+        text = ping_openai_compatible_chat(
+            openai_baseurl="https://example.com",
+            openai_key="key",
+            openai_model="m1",
+            timeout_sec=12,
+            urlopen=fake_urlopen,
+        )
+        self.assertEqual(text, "pong")
+
+    def test_ping_openai_compatible_chat_wraps_http_error(self) -> None:
+        def fake_urlopen(req, timeout=0):
+            raise urllib_error.HTTPError(
+                url="https://example.com",
+                code=401,
+                msg="nope",
+                hdrs=None,
+                fp=io.BytesIO(b'{"error":"bad", "api_key":"secret-key"}'),
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "模型调用失败 HTTP 401") as cm:
+            ping_openai_compatible_chat(
+                openai_baseurl="https://example.com",
+                openai_key="key",
+                openai_model="m1",
+                timeout_sec=12,
+                urlopen=fake_urlopen,
+            )
+        self.assertNotIn("secret-key", str(cm.exception))
+        self.assertIn("***", str(cm.exception))
+
+    def test_ping_openai_compatible_chat_wraps_non_json_response(self) -> None:
+        class RawResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+            def read(self) -> bytes:
+                return b"not json"
+
+        with self.assertRaisesRegex(RuntimeError, "模型响应不是合法 JSON"):
+            ping_openai_compatible_chat(
+                openai_baseurl="https://example.com",
+                openai_key="key",
+                openai_model="m1",
+                timeout_sec=12,
+                urlopen=lambda req, timeout=0: RawResponse(),
+            )
 
     def test_call_analysis_model_wraps_http_error(self) -> None:
         def fake_urlopen(req, timeout=0):

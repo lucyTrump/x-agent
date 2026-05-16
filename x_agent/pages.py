@@ -331,6 +331,7 @@ def _render_page_document(
   body_html: str,
   extra_css: str = "",
   script_html: str = "",
+  post_main_html: str = "",
 ) -> str:
   return (
     "<!DOCTYPE html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
@@ -343,6 +344,7 @@ def _render_page_document(
     + '<main class="page-shell">'
     + body_html
     + "</main>"
+    + post_main_html
     + script_html
     + "</body></html>"
     )
@@ -1118,6 +1120,28 @@ def render_settings_html(
             fragments.append(head + control + tail)
         return "".join(fragments)
 
+    oa_modal_html = (
+        '<div id="oaModal" class="oa-modal" style="display:none" aria-hidden="true">'
+        '<div class="oa-modal-backdrop" id="oaModalBackdrop"></div>'
+        '<div class="oa-modal-panel" role="dialog" aria-modal="true" aria-labelledby="oaModalTitle">'
+        '<div class="oa-modal-head"><h3 id="oaModalTitle" style="margin:0;font-size:1.1rem">添加 OpenAI 兼容网关</h3>'
+        '<button type="button" class="oa-modal-close" id="oaModalClose" aria-label="关闭">×</button></div>'
+        '<div class="oa-modal-body">'
+        '<div class="field compact"><label for="oaInBase">Base URL</label>'
+        '<input id="oaInBase" type="text" autocomplete="off" placeholder="https://api.openai.com/v1" />'
+        '<div class="field-note">建议含 <code>/v1</code>；保存时会规范为不含尾部 <code>/v1</code> 的根地址以匹配本服务请求路径。</div></div>'
+        '<div class="field compact" style="margin-top:12px"><label for="oaInKey">API Key</label>'
+        '<input id="oaInKey" type="password" autocomplete="new-password" /></div>'
+        '<div id="oaModalErr" class="field-note" style="margin-top:10px;color:#b42318;display:none"></div>'
+        '<div class="action-row" style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end">'
+        '<button type="button" class="btn secondary" id="oaModalCancel">取消</button>'
+        '<button type="button" class="btn" id="oaModalSubmit">添加并拉取模型列表</button></div></div></div></div>'
+    )
+
+    settings_toast_host_html = (
+        '<div id="settingsToastHost" class="settings-toast-host" aria-live="polite" aria-atomic="true"></div>'
+    )
+
     body_html = (
         '<div class="settings-shell">'
         '<div class="settings-tablist" role="tablist" aria-label="设置分类">'
@@ -1139,28 +1163,15 @@ def render_settings_html(
         + '<section class="panel"><div class="panel-head"><div><h2>LLM 大模型配置</h2>'
         + '<div id="oaCatalogSection" style="margin-bottom:22px;padding-bottom:20px;border-bottom:1px solid rgba(15,23,42,.08)">'
         + '<div class="field compact"><strong>当前使用模型</strong><div id="oaCurrentModel" class="field-note" style="margin-top:6px;font-size:1rem;color:var(--text)">加载中…</div></div>'
-        + '<div class="field compact" style="margin-top:14px"><label for="oaModelSelect">切换为其他已保存模型</label>'
+        + '<div class="field compact" style="margin-top:14px"><label>切换为其他已保存模型</label>'
         + '<div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:6px">'
-        + '<select id="oaModelSelect" style="min-width:min(100%,320px);flex:1;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid rgba(15,23,42,.12)"></select>'
+        + '<select id="oaProviderSelect" aria-label="选择 Provider" style="min-width:min(100%,280px);flex:1;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid rgba(15,23,42,.12)"></select>'
+        + '<select id="oaModelSelect" aria-label="选择模型" style="min-width:min(100%,240px);flex:1;font:inherit;padding:8px 10px;border-radius:10px;border:1px solid rgba(15,23,42,.12)"></select>'
+        + '<button type="button" class="btn secondary" id="oaBtnTestModel">测试</button>'
         + '<button type="button" class="btn secondary" id="oaBtnSwitchModel">切换</button></div></div>'
         + '<div class="action-row" style="margin-top:14px"><button type="button" class="btn" id="oaBtnAddGateway">增加模型（网关）</button></div>'
-        + '<div id="oaCatalogCards" class="oa-catalog-cards" style="margin-top:14px;display:flex;flex-direction:column;gap:12px"></div>'
+        + '<div id="oaCatalogCards" class="oa-catalog-cards" style="margin-top:14px;display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:14px"></div>'
         + '</div>'
-        + '<div id="oaModal" class="oa-modal" style="display:none" aria-hidden="true">'
-        + '<div class="oa-modal-backdrop" id="oaModalBackdrop"></div>'
-        + '<div class="oa-modal-panel" role="dialog" aria-modal="true" aria-labelledby="oaModalTitle">'
-        + '<div class="oa-modal-head"><h3 id="oaModalTitle" style="margin:0;font-size:1.1rem">添加 OpenAI 兼容网关</h3>'
-        + '<button type="button" class="oa-modal-close" id="oaModalClose" aria-label="关闭">×</button></div>'
-        + '<div class="oa-modal-body">'
-        + '<div class="field compact"><label for="oaInBase">Base URL</label>'
-        + '<input id="oaInBase" type="text" autocomplete="off" placeholder="https://api.openai.com/v1" />'
-        + '<div class="field-note">建议含 <code>/v1</code>；保存时会规范为不含尾部 <code>/v1</code> 的根地址以匹配本服务请求路径。</div></div>'
-        + '<div class="field compact" style="margin-top:12px"><label for="oaInKey">API Key</label>'
-        + '<input id="oaInKey" type="password" autocomplete="new-password" /></div>'
-        + '<div id="oaModalErr" class="field-note" style="margin-top:10px;color:#b42318;display:none"></div>'
-        + '<div class="action-row" style="margin-top:16px;display:flex;gap:10px;justify-content:flex-end">'
-        + '<button type="button" class="btn secondary" id="oaModalCancel">取消</button>'
-        + '<button type="button" class="btn" id="oaModalSubmit">添加并拉取模型列表</button></div></div></div></div>'
         + '</section>'
         + "</div>"
         + '<div id="settings-panel-telegram" role="tabpanel" class="settings-tab-panel" hidden '
@@ -1229,6 +1240,7 @@ const serverForm = document.getElementById('serverSettingsForm');
 const telegramSaveBtn = document.getElementById('telegramSaveBtn');
 const serverSaveBtn = document.getElementById('serverSaveBtn');
 const result = document.getElementById('result');
+let oaCatalogItems = [];
 
 (function initSettingsTabs() {
   const tablist = document.querySelector('.settings-tablist[role="tablist"]');
@@ -1352,6 +1364,21 @@ function showIntegrationResult(message, kind) {
   result.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
+function showSettingsToast(message, kind) {
+  const host = document.getElementById('settingsToastHost');
+  if (!host) return;
+  const el = document.createElement('div');
+  el.className = 'settings-toast' + (kind === 'error' ? ' is-error' : kind === 'success' ? ' is-success' : '');
+  el.textContent = message;
+  host.appendChild(el);
+  requestAnimationFrame(function () { el.classList.add('is-visible'); });
+  const ms = kind === 'error' ? 5600 : 4000;
+  setTimeout(function () {
+    el.classList.remove('is-visible');
+    setTimeout(function () { el.remove(); }, 280);
+  }, ms);
+}
+
 async function syncIntegrationSettingsFromServer(options = {}) {
   const allowInputSync = Boolean(options.allowInputSync);
   try {
@@ -1365,10 +1392,39 @@ async function syncIntegrationSettingsFromServer(options = {}) {
   } catch (error) {}
 }
 
+function fillOaModelSelectForProvider(providerId, items, activeModel) {
+  const modelSel = document.getElementById('oaModelSelect');
+  if (!modelSel) return;
+  modelSel.innerHTML = '';
+  const ph = document.createElement('option');
+  ph.value = '';
+  ph.textContent = '请选择模型…';
+  modelSel.appendChild(ph);
+  if (!providerId) return;
+  const item = items.find(function (it) { return it.id === providerId; });
+  if (!item) return;
+  const models = Array.isArray(item.models) ? item.models : [];
+  models.forEach(function (m) {
+    const opt = document.createElement('option');
+    opt.value = m;
+    opt.textContent = m;
+    modelSel.appendChild(opt);
+  });
+  if (activeModel) {
+    for (let i = 0; i < modelSel.options.length; i++) {
+      if (modelSel.options[i].value === activeModel) {
+        modelSel.selectedIndex = i;
+        break;
+      }
+    }
+  }
+}
+
 function hydrateOpenAiCatalogUi(data) {
   if (!data) return;
   const active = data.openaiActive || {};
   const items = (data.openaiCatalog && data.openaiCatalog.items) ? data.openaiCatalog.items : [];
+  oaCatalogItems = items;
   const cur = document.getElementById('oaCurrentModel');
   if (cur) {
     if (active.configured && active.model) {
@@ -1377,35 +1433,29 @@ function hydrateOpenAiCatalogUi(data) {
       cur.textContent = '尚未配置或未选择模型';
     }
   }
-  const sel = document.getElementById('oaModelSelect');
-  if (sel) {
-    sel.innerHTML = '';
+  const providerSel = document.getElementById('oaProviderSelect');
+  if (providerSel) {
+    providerSel.innerHTML = '';
     const ph = document.createElement('option');
     ph.value = '';
-    ph.textContent = '请选择…';
-    sel.appendChild(ph);
+    ph.textContent = '请选择 Provider…';
+    providerSel.appendChild(ph);
     items.forEach(function (it) {
-      const models = Array.isArray(it.models) ? it.models : [];
-      models.forEach(function (m) {
-        const opt = document.createElement('option');
-        opt.value = JSON.stringify({ providerId: it.id, model: m });
-        opt.textContent = m + ' — ' + String(it.baseURL || '');
-        sel.appendChild(opt);
-      });
+      const opt = document.createElement('option');
+      opt.value = it.id;
+      opt.textContent = String(it.baseURL || it.id || '未命名网关');
+      providerSel.appendChild(opt);
     });
     const pid = active.providerId || '';
-    const mdl = active.model || '';
-    for (let i = 0; i < sel.options.length; i++) {
-      const v = sel.options[i].value;
-      if (!v) continue;
-      try {
-        const o = JSON.parse(v);
-        if (o && o.providerId === pid && o.model === mdl) {
-          sel.selectedIndex = i;
+    if (pid) {
+      for (let i = 0; i < providerSel.options.length; i++) {
+        if (providerSel.options[i].value === pid) {
+          providerSel.selectedIndex = i;
           break;
         }
-      } catch (e) {}
+      }
     }
+    fillOaModelSelectForProvider(providerSel.value, items, active.model || '');
   }
   renderOaCatalogCards(items, active);
 }
@@ -1453,11 +1503,11 @@ function renderOaCatalogCards(items, active) {
     lab.style.cssText = 'margin-top:10px;font-size:.88rem;color:#444';
     lab.innerHTML = '<strong>模型</strong>';
     const ul = document.createElement('ul');
-    ul.style.cssText = 'margin:6px 0 0;padding-left:1.2rem;display:flex;flex-wrap:wrap;gap:16px';
+    ul.style.cssText = 'margin:6px 0 0;padding-left:1.2rem;display:flex;flex-wrap:wrap;gap:6px;max-height:200px;overflow-y:auto';
     if (models.length) {
       models.forEach(function (m) {
         const li = document.createElement('li');
-        li.style.cssText = 'margin:2px 0;font-family:ui-monospace,monospace;font-size:.85rem';
+        li.style.cssText = 'margin:2px 0;font-family:ui-monospace,monospace;font-size:.85rem;line-height:1';
         li.textContent = String(m);
         ul.appendChild(li);
       });
@@ -1509,7 +1559,9 @@ function oaCloseModal() {
 
 (function initOpenAiCatalogUi() {
   const btnAdd = document.getElementById('oaBtnAddGateway');
+  const btnTest = document.getElementById('oaBtnTestModel');
   const btnSw = document.getElementById('oaBtnSwitchModel');
+  const providerSel = document.getElementById('oaProviderSelect');
   const bd = document.getElementById('oaModalBackdrop');
   const bc = document.getElementById('oaModalCancel');
   const bx = document.getElementById('oaModalClose');
@@ -1552,20 +1604,48 @@ function oaCloseModal() {
       }
     });
   }
+  if (providerSel) {
+    providerSel.addEventListener('change', function () {
+      fillOaModelSelectForProvider(providerSel.value, oaCatalogItems, '');
+    });
+  }
+  if (btnTest) {
+    btnTest.addEventListener('click', async () => {
+      const modelSel = document.getElementById('oaModelSelect');
+      if (!providerSel || !providerSel.value || !modelSel || !modelSel.value) {
+        showSettingsToast('请先选择 Provider 与模型。', 'error');
+        return;
+      }
+      const body = { providerId: providerSel.value, model: modelSel.value };
+      btnTest.disabled = true;
+      try {
+        const resp = await fetch('/settings/integrations/openai/test-model', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok || data.ok === false) {
+          showSettingsToast('测试失败：' + (data.error || ('HTTP ' + resp.status)), 'error');
+          return;
+        }
+        const hint = data.snippet ? (' 回复片段：' + String(data.snippet)) : '';
+        showSettingsToast('测试成功：所选模型可正常调用。' + hint, 'success');
+      } catch (e) {
+        showSettingsToast(String(e), 'error');
+      } finally {
+        btnTest.disabled = false;
+      }
+    });
+  }
   if (btnSw) {
     btnSw.addEventListener('click', async () => {
-      const sel = document.getElementById('oaModelSelect');
-      if (!sel || !sel.value) {
-        showIntegrationResult('请先在列表中选择一项模型。', 'error');
+      const modelSel = document.getElementById('oaModelSelect');
+      if (!providerSel || !providerSel.value || !modelSel || !modelSel.value) {
+        showIntegrationResult('请先选择 Provider 与模型。', 'error');
         return;
       }
-      let body;
-      try {
-        body = JSON.parse(sel.value);
-      } catch (e) {
-        showIntegrationResult('选项解析失败', 'error');
-        return;
-      }
+      const body = { providerId: providerSel.value, model: modelSel.value };
       btnSw.disabled = true;
       try {
         const resp = await fetch('/settings/integrations/openai/active', {
@@ -1672,7 +1752,6 @@ async function submitIntegrationForm(form, saveBtn, title) {
     if (data && data.current) {
       applyIntegrationSettingsToForm(form, data.current, {allowInputSync: true});
     }
-    await syncIntegrationSettingsFromServer({allowInputSync: true});
   } catch (error) {
     showIntegrationResult(String(error), 'error');
   } finally {
@@ -1693,7 +1772,7 @@ serverForm?.addEventListener('submit', async (event) => {
 markFormDirtyOnInput(telegramForm);
 if (serverForm) markFormDirtyOnInput(serverForm);
 
-window.setInterval(syncIntegrationSettingsFromServer, 10000);
+/* 首次进入设置页拉取集成状态与 OpenAI 目录；LLM 相关变更后再 GET 见各按钮成功回调。 */
 syncIntegrationSettingsFromServer();
 
 (function analysisPromptEditor() {
@@ -1935,14 +2014,16 @@ syncIntegrationSettingsFromServer();
     settings_extra_css = (
         ".label-current{margin-left:8px;color:#6e6e73;font-weight:500;font-size:.9em}"
         ".settings-shell{margin-top:2px}"
-        ".oa-modal{position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;padding:16px}"
-        ".oa-modal-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.45)}"
-        ".oa-modal-panel{position:relative;z-index:1;max-width:480px;width:100%;border-radius:16px;"
-        "background:#fff;border:1px solid rgba(15,23,42,.1);box-shadow:0 24px 60px rgba(15,23,42,.2)}"
-        ".oa-modal-head{display:flex;align-items:center;justify-content:space-between;padding:16px 18px;"
+        ".oa-modal{position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;"
+        "padding:0;overflow-y:auto;-webkit-overflow-scrolling:touch}"
+        ".oa-modal-backdrop{position:fixed;inset:0;background:rgba(15,23,42,.45)}"
+        ".oa-modal-panel{position:relative;z-index:1;height:100vh;max-height:100vh;max-width:480px;width:100%;"
+        "margin:0 auto;border-radius:16px;background:#fff;border:1px solid rgba(15,23,42,.1);"
+        "box-shadow:0 24px 60px rgba(15,23,42,.2);display:flex;flex-direction:column;overflow:hidden;box-sizing:border-box}"
+        ".oa-modal-head{display:flex;align-items:center;justify-content:space-between;flex-shrink:0;padding:16px 18px;"
         "border-bottom:1px solid rgba(15,23,42,.08)}"
         ".oa-modal-close{border:none;background:transparent;font-size:1.5rem;line-height:1;cursor:pointer;color:#6e6e73}"
-        ".oa-modal-body{padding:16px 18px 18px}"
+        ".oa-modal-body{flex:1 1 auto;min-height:0;overflow-y:auto;padding:16px 18px 18px}"
         ".settings-tablist{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px;padding-bottom:12px;"
         "border-bottom:1px solid rgba(15,23,42,.08)}"
         ".settings-tab{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid rgba(15,23,42,.1);"
@@ -1952,6 +2033,14 @@ syncIntegrationSettingsFromServer();
         "background:rgba(240,249,255,.95);font-weight:600}"
         "@media(max-width:560px){.settings-tablist{gap:6px}.settings-tab{padding:7px 10px;font-size:.86rem}}"
         "@media(max-width:900px){.ap-grid{grid-template-columns:1fr!important}}"
+        ".settings-toast-host{position:fixed;right:16px;bottom:20px;z-index:120;display:flex;flex-direction:column;"
+        "gap:8px;align-items:flex-end;pointer-events:none;max-width:min(420px,calc(100vw - 32px))}"
+        ".settings-toast{pointer-events:auto;padding:12px 16px;border-radius:12px;font-size:.92rem;line-height:1.45;"
+        "font-weight:600;box-shadow:0 12px 36px rgba(15,23,42,.18);border:1px solid rgba(15,23,42,.1);opacity:0;"
+        "transform:translateY(10px);transition:opacity .24s ease,transform .24s ease}"
+        ".settings-toast.is-visible{opacity:1;transform:translateY(0)}"
+        ".settings-toast.is-success{background:rgba(232,246,239,.98);color:#0d5728;border-color:rgba(22,121,75,.28)}"
+        ".settings-toast.is-error{background:rgba(254,242,242,.98);color:#7f1d1d;border-color:rgba(180,35,24,.25)}"
     )
 
     return _render_page_document(
@@ -1961,8 +2050,9 @@ syncIntegrationSettingsFromServer();
         heading="设置",
         subtitle="服务（上报地址）、集成与大模型、Telegram 与分析 Prompt；轮询间隔、抓取默认等数值运行参数请在「定时任务」页保存。",
         body_html=body_html,
-      extra_css=settings_extra_css,
+        extra_css=settings_extra_css,
         script_html=script_html,
+        post_main_html=oa_modal_html + settings_toast_host_html,
     )
 
 
