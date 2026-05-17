@@ -4,7 +4,9 @@ import unittest
 from urllib import error as urllib_error
 
 from x_agent.analysis_clients import (
+    LOCALIZE_RAW_DELIMITER,
     call_analysis_model,
+    call_analysis_two_stage_with_fallback,
     normalize_analysis_report,
     ping_openai_compatible_chat,
     push_analysis_to_telegram,
@@ -120,6 +122,38 @@ class AnalysisClientsTest(unittest.TestCase):
                 timeout_sec=12,
                 urlopen=lambda req, timeout=0: RawResponse(),
             )
+
+    def test_call_analysis_two_stage_runs_localize_after_analysis(self) -> None:
+        calls = []
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            calls.append(body["messages"][-1]["content"])
+            if len(calls) == 1:
+                payload = {"executive_summary": "weak signal in English"}
+            else:
+                payload = {"executive_summary": "英文弱信号"}
+            return _FakeResponse(
+                {
+                    "choices": [
+                        {"message": {"content": json.dumps(payload, ensure_ascii=False)}}
+                    ]
+                }
+            )
+
+        report, raw = call_analysis_two_stage_with_fallback(
+            prompt_text="analyze",
+            providers=[{"baseurl": "https://example.com", "key": "k", "model": "m"}],
+            analysis_timeout_sec=12,
+            system_prompt="stage1-system",
+            localize_system_prompt="stage2-system",
+            urlopen=fake_urlopen,
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("weak signal in English", calls[1])
+        self.assertEqual(report["executive_summary"], "英文弱信号")
+        self.assertIn(LOCALIZE_RAW_DELIMITER, raw)
 
     def test_call_analysis_model_wraps_http_error(self) -> None:
         def fake_urlopen(req, timeout=0):

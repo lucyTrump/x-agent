@@ -2177,6 +2177,14 @@ def render_analysis_html(
     .xp-composer-head{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:8px;flex-wrap:wrap}
     .xp-composer-head label{font-size:.9rem;font-weight:600;color:#1d1d1f}
     .xp-composer-hint{font-size:.78rem;color:#8e8e93;line-height:1.4}
+    .xp-variants{display:none;margin:0 0 12px;padding:10px;border-radius:12px;background:rgba(240,249,255,.8);border:1px solid rgba(14,165,233,.22)}
+    .xp-variant-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:8px}
+    .xp-variant-card{border:1px solid rgba(15,23,42,.12);border-radius:10px;background:rgba(255,255,255,.92);padding:10px;text-align:left;cursor:pointer;color:#1d1d1f;font:inherit;line-height:1.35}
+    .xp-variant-card:hover{border-color:rgba(9,105,218,.4);box-shadow:0 6px 18px rgba(15,23,42,.08)}
+    .xp-variant-card.is-active{border-color:#0969da;box-shadow:0 0 0 3px rgba(9,105,218,.12)}
+    .xp-variant-title{font-weight:700;font-size:.84rem;margin-bottom:4px}
+    .xp-variant-meta{font-size:.72rem;color:#6e6e73;margin-bottom:6px}
+    .xp-variant-preview{font-size:.78rem;color:#3a3a3c;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;white-space:pre-wrap}
     .as-airdrop-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:8px;flex-wrap:wrap}
     .as-airdrop-head h3{margin:0;flex:1;min-width:0}
     .btn-tiny{padding:5px 11px;font-size:.78rem;border-radius:8px;border:1px solid rgba(15,23,42,.14);background:rgba(255,255,255,.92);cursor:pointer;font-weight:600;color:#1d1d1f}
@@ -2185,6 +2193,25 @@ def render_analysis_html(
     .x-publish-posted-stamp{display:none;margin-left:8px;padding:3px 9px;font-size:.65rem;font-weight:800;letter-spacing:.08em;color:#9a3412;border:2px solid rgba(154,52,18,.45);border-radius:4px;transform:rotate(-5deg);background:linear-gradient(180deg,rgba(255,251,235,.98),rgba(254,243,199,.92));vertical-align:middle;line-height:1.15;user-select:none;box-shadow:0 1px 0 rgba(255,255,255,.8) inset}
     .x-publish-posted-stamp.is-on{display:inline-block}
     .xp-modal-posted{margin-left:6px;vertical-align:middle}
+    .xp-humanizer-panel{margin:12px 0 0;border:1px solid rgba(15,23,42,.1);border-radius:12px;background:rgba(248,250,252,.85);overflow:hidden}
+    .xp-humanizer-panel>summary{cursor:pointer;padding:10px 14px;font-size:.88rem;font-weight:600;color:#1d1d1f;list-style:none;user-select:none}
+    .xp-humanizer-panel>summary::-webkit-details-marker{display:none}
+    .xp-humanizer-panel>summary::before{content:"▸ ";color:#6e6e73;font-weight:700}
+    .xp-humanizer-panel[open]>summary::before{content:"▾ "}
+    .xp-humanizer-body{padding:0 14px 14px;border-top:1px solid rgba(15,23,42,.06)}
+    .xp-humanizer-label{display:block;font-size:.82rem;font-weight:600;color:#3a3a3c;margin:10px 0 6px}
+    .xp-humanizer-ta{width:100%;box-sizing:border-box;min-height:120px;padding:12px 14px;border:1px solid rgba(15,23,42,.12);border-radius:10px;font-size:.9rem;line-height:1.5;resize:vertical;background:rgba(255,255,255,.96);font-family:inherit;white-space:pre-wrap}
+    .xp-humanizer-ta:focus{outline:none;border-color:rgba(9,105,218,.45);box-shadow:0 0 0 3px rgba(9,105,218,.12)}
+    .xp-humanizer-actions{display:flex;gap:8px;flex-wrap:wrap;margin:10px 0;align-items:center}
+    .xp-humanizer-status{font-size:.8rem;color:#6e6e73;min-height:1.2em;flex:1 1 100%}
+    .xp-collapse-panel{margin:0 0 10px;border:1px solid rgba(15,23,42,.1);border-radius:12px;background:rgba(248,250,252,.85);overflow:hidden}
+    .xp-collapse-panel>summary{cursor:pointer;padding:10px 14px;font-size:.88rem;font-weight:600;color:#1d1d1f;list-style:none;user-select:none}
+    .xp-collapse-panel>summary::-webkit-details-marker{display:none}
+    .xp-collapse-panel>summary::before{content:"▸ ";color:#6e6e73;font-weight:700}
+    .xp-collapse-panel[open]>summary::before{content:"▾ "}
+    .xp-collapse-body{padding:0 14px 14px;border-top:1px solid rgba(15,23,42,.06)}
+    .xp-source-hint{margin:0 0 8px;font-size:.78rem;color:#6e6e73;line-height:1.45}
+    .xp-source-pre{margin:0;max-height:280px;overflow:auto;padding:12px 14px;border:1px solid rgba(15,23,42,.1);border-radius:10px;background:rgba(255,255,255,.96);font-size:.8rem;line-height:1.45;white-space:pre-wrap;word-break:break-word;font-family:'SFMono-Regular',ui-monospace,Menlo,monospace;color:#1d1d1f}
 .pager-dock{position:fixed;left:0;right:0;bottom:0;z-index:40;padding:10px 16px;border-top:1px solid rgba(15,23,42,.1);background:rgba(245,245,247,.92);backdrop-filter:blur(10px)}
     .pager-dock .pager{max-width:1180px;margin:0 auto;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
     .pager-dock .pager-item{display:inline-flex;align-items:center;justify-content:center;padding:8px 12px;border-radius:10px;border:1px solid rgba(15,23,42,.1);background:#fff;color:#1d1d1f;font-size:.9rem;font-weight:600}
@@ -2391,6 +2418,14 @@ def render_analysis_html(
     </div>
     <div id="xPublishFeedback" style="font-size:.84rem;min-height:1.2em;margin-bottom:8px;color:#6e6e73"></div>
     <div id="xPublishRankPanel" style="display:none;margin-bottom:14px;padding:12px;border-radius:10px;background:rgba(250,245,255,.65);border:1px solid rgba(124,58,237,.2);font-size:.86rem;line-height:1.55"></div>
+    <div id="xPublishVariantsPanel" class="xp-variants"></div>
+    <details class="xp-collapse-panel xp-source-panel" id="xPublishSourcePanel">
+      <summary>生成推文依据（原文）</summary>
+      <div class="xp-collapse-body">
+        <p class="xp-source-hint">以下为送入「生成推文」的条目 JSON（热度筛选后的 selected_items）。</p>
+        <pre id="xPublishSourcePre" class="xp-source-pre">暂无。请先完成「热度筛选」。</pre>
+      </div>
+    </details>
     <div id="xPublishComposerPanel" style="display:none;margin-bottom:6px">
       <div class="xp-composer-head">
         <label for="xPublishComposer">推文汇总（预览即正文）</label>
@@ -2398,6 +2433,21 @@ def render_analysis_html(
       </div>
       <textarea id="xPublishComposer" rows="16" spellcheck="false" placeholder="完成热度筛选并生成推文后，全文会出现在这里；也可先写再保存。"></textarea>
     </div>
+    <details class="xp-humanizer-panel" id="xPublishHumanizerPanel">
+      <summary>Humanizer 润色（可选）</summary>
+      <div class="xp-humanizer-body">
+        <label class="xp-humanizer-label" for="xPublishHumanizerInput">输入</label>
+        <textarea id="xPublishHumanizerInput" class="xp-humanizer-ta" rows="8" spellcheck="false" placeholder="粘贴任意待润色正文…"></textarea>
+        <div class="xp-humanizer-actions">
+          <button type="button" class="btn secondary" id="xPublishHumanizeBtn">Humanize</button>
+          <button type="button" class="btn-tiny" id="xPublishHumanizerLoadBtn">从下方载入</button>
+          <button type="button" class="btn-tiny" id="xPublishHumanizerApplyBtn">填入下方编辑器</button>
+          <span id="xPublishHumanizerStatus" class="xp-humanizer-status"></span>
+        </div>
+        <label class="xp-humanizer-label" for="xPublishHumanizerOutput">输出</label>
+        <textarea id="xPublishHumanizerOutput" class="xp-humanizer-ta" rows="8" spellcheck="false" placeholder="润色结果将显示在这里，可编辑后再填入推文汇总。"></textarea>
+      </div>
+    </details>
   </div>
 </div>
 <div class="analysis-runs">{"".join(cards) if cards else '<section class="panel"><p>暂无分析结果。</p></section>'}</div>
@@ -2601,9 +2651,18 @@ const xPublishDraftBtn = document.getElementById('xPublishDraftBtn');
 const xPublishPostToX = document.getElementById('xPublishPostToX');
 const xPublishFeedback = document.getElementById('xPublishFeedback');
 const xPublishRankPanel = document.getElementById('xPublishRankPanel');
+const xPublishVariantsPanel = document.getElementById('xPublishVariantsPanel');
 const xPublishComposerPanel = document.getElementById('xPublishComposerPanel');
 const xPublishComposer = document.getElementById('xPublishComposer');
-const xPublishState = { runId: null, selectedItems: null, rankSnapshot: null, draftSaveTimer: null, postedToXAt: null };
+const xPublishSourcePre = document.getElementById('xPublishSourcePre');
+const xPublishHumanizerPanel = document.getElementById('xPublishHumanizerPanel');
+const xPublishHumanizerInput = document.getElementById('xPublishHumanizerInput');
+const xPublishHumanizerOutput = document.getElementById('xPublishHumanizerOutput');
+const xPublishHumanizeBtn = document.getElementById('xPublishHumanizeBtn');
+const xPublishHumanizerLoadBtn = document.getElementById('xPublishHumanizerLoadBtn');
+const xPublishHumanizerApplyBtn = document.getElementById('xPublishHumanizerApplyBtn');
+const xPublishHumanizerStatus = document.getElementById('xPublishHumanizerStatus');
+const xPublishState = { runId: null, selectedItems: null, rankSnapshot: null, draftSaveTimer: null, postedToXAt: null, draftVariants: null, selectedVariantIndex: 0, humanizeBusy: false };
 
 function escapeHtml(s) {
   return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -2629,6 +2688,41 @@ function mergeDraftDisplayText(d) {
   }
   if (String(d.hashtags_line || '').trim()) parts.push(String(d.hashtags_line).trim());
   return parts.join('\\n\\n');
+}
+
+function renderDraftVariants(pack) {
+  if (!xPublishVariantsPanel) return;
+  const variants = pack && Array.isArray(pack.variants) ? pack.variants : [];
+  xPublishState.draftVariants = variants;
+  xPublishState.selectedVariantIndex = Number(pack && pack.selected_variant_index) || 0;
+  if (!variants.length) {
+    xPublishVariantsPanel.style.display = 'none';
+    xPublishVariantsPanel.innerHTML = '';
+    return;
+  }
+  let html = '<div style="font-size:.82rem;color:#0369a1;font-weight:700">候选文案（点卡片切换到编辑框）</div><div class="xp-variant-grid">';
+  variants.forEach((v, idx) => {
+    const active = idx === xPublishState.selectedVariantIndex ? ' is-active' : '';
+    const score = v.ai_taste_score === undefined || v.ai_taste_score === null ? '?' : String(v.ai_taste_score);
+    const warn = v.needs_rewrite ? ' · 需再改' : '';
+    html += '<button type="button" class="xp-variant-card' + active + '" data-xp-variant="' + idx + '">';
+    html += '<div class="xp-variant-title">' + escapeHtml(v.style || ('候选 ' + (idx + 1))) + '</div>';
+    html += '<div class="xp-variant-meta">AI味 ' + escapeHtml(score) + '/10' + escapeHtml(warn) + '</div>';
+    html += '<div class="xp-variant-preview">' + escapeHtml(mergeDraftDisplayText(v)) + '</div>';
+    html += '</button>';
+  });
+  html += '</div>';
+  xPublishVariantsPanel.innerHTML = html;
+  xPublishVariantsPanel.style.display = 'block';
+}
+
+function selectDraftVariant(idx, persist) {
+  const variants = xPublishState.draftVariants || [];
+  if (!variants[idx]) return;
+  xPublishState.selectedVariantIndex = idx;
+  fillComposerFromDraft(variants[idx]);
+  renderDraftVariants({ variants: variants, selected_variant_index: idx });
+  if (persist) void persistDraftToServer();
 }
 
 function hasRankSelection() {
@@ -2706,13 +2800,43 @@ function updateComposerPanelVisibility() {
   xPublishComposerPanel.style.display = hasRankSelection() || txt ? 'block' : 'none';
 }
 
+function renderDraftSourcePanel(items) {
+  if (!xPublishSourcePre) return;
+  if (!items || !items.length) {
+    xPublishSourcePre.textContent = '暂无。请先完成「热度筛选」。';
+    return;
+  }
+  try {
+    xPublishSourcePre.textContent = JSON.stringify(items, null, 2);
+  } catch (e) {
+    xPublishSourcePre.textContent = String(items);
+  }
+}
+
+function setHumanizerStatus(text, kind) {
+  if (!xPublishHumanizerStatus) return;
+  xPublishHumanizerStatus.textContent = text || '';
+  xPublishHumanizerStatus.style.color = kind === 'ok' ? '#15803d' : kind === 'bad' ? '#b42318' : '#6e6e73';
+}
+
 function clearXPublishUi() {
   xPublishState.selectedItems = null;
   xPublishState.rankSnapshot = null;
   xPublishState.postedToXAt = null;
+  xPublishState.draftVariants = null;
+  xPublishState.selectedVariantIndex = 0;
+  xPublishState.humanizeBusy = false;
+  if (xPublishHumanizerInput) xPublishHumanizerInput.value = '';
+  if (xPublishHumanizerOutput) xPublishHumanizerOutput.value = '';
+  setHumanizerStatus('', '');
+  renderDraftSourcePanel(null);
   if (xPublishRankPanel) {
     xPublishRankPanel.style.display = 'none';
     xPublishRankPanel.innerHTML = '';
+  }
+  if (xPublishVariantsPanel) {
+    xPublishVariantsPanel.style.display = 'none';
+    xPublishVariantsPanel.innerHTML = '';
   }
   if (xPublishComposer) xPublishComposer.value = '';
   if (xPublishComposerPanel) xPublishComposerPanel.style.display = 'none';
@@ -2742,6 +2866,7 @@ function renderRankFromPayload(data) {
   html += '</ol>';
   xPublishRankPanel.innerHTML = html;
   xPublishRankPanel.style.display = 'block';
+  renderDraftSourcePanel(sel);
 }
 
 function fillComposerFromDraft(draft) {
@@ -2762,7 +2887,14 @@ async function persistDraftToServer() {
     await fetch('/analysis/publish/airdrop-save-draft', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ analysisRunId: Number(rid), draft: { full_text: xPublishComposer.value } }),
+      body: JSON.stringify({
+        analysisRunId: Number(rid),
+        draft: {
+          full_text: xPublishComposer.value,
+          variants: xPublishState.draftVariants || undefined,
+          selected_variant_index: xPublishState.selectedVariantIndex || 0,
+        },
+      }),
     });
   } catch (e) {
     console.warn('airdrop draft save', e);
@@ -2815,7 +2947,10 @@ async function openXPublishModal(runId) {
       if (xPublishDraftBtn) xPublishDraftBtn.disabled = false;
     }
     syncRankButtonLabel();
-    if (d.draft) fillComposerFromDraft(d.draft);
+    if (d.draft) {
+      if (Array.isArray(d.draft.variants)) renderDraftVariants(d.draft);
+      fillComposerFromDraft(d.draft);
+    }
     else updateComposerPanelVisibility();
     syncPostToXLink();
     xPublishState.postedToXAt = d.postedToXAt || null;
@@ -2844,6 +2979,13 @@ document.addEventListener('click', (e) => {
   const rid = sec.getAttribute('data-run-id');
   if (!rid) return;
   void openXPublishModal(rid);
+});
+
+document.addEventListener('click', (e) => {
+  const variantBtn = e.target.closest('[data-xp-variant]');
+  if (!variantBtn) return;
+  const idx = Number(variantBtn.getAttribute('data-xp-variant'));
+  if (!Number.isNaN(idx)) selectDraftVariant(idx, true);
 });
 
 xPublishModalClose?.addEventListener('click', () => { void closeXPublishModal(); });
@@ -2962,10 +3104,13 @@ async function runAirdropDraftApi() {
       main_tweet: data.main_tweet,
       thread: data.thread,
       hashtags_line: data.hashtags_line,
+      variants: data.variants || [],
+      selected_variant_index: data.selected_variant_index || 0,
     };
+    renderDraftVariants(pack);
     fillComposerFromDraft(pack);
     await persistDraftToServer();
-    setXPublishFeedback('推文已写入服务端。', 'ok');
+    setXPublishFeedback('已生成 ' + ((pack.variants || []).length || 1) + ' 个候选（内容由 humanizer 规则自由发挥），默认选中 AI 味最低的一版。', 'ok');
   } catch (err) {
     setXPublishFeedback(String(err && err.message ? err.message : err), 'bad');
   } finally {
@@ -2976,6 +3121,63 @@ async function runAirdropDraftApi() {
 }
 
 xPublishDraftBtn?.addEventListener('click', () => { void runAirdropDraftApi(); });
+
+xPublishHumanizerLoadBtn?.addEventListener('click', () => {
+  if (!xPublishHumanizerInput || !xPublishComposer) return;
+  const t = xPublishComposer.value.trim();
+  if (!t) {
+    setHumanizerStatus('下方编辑器为空，无可载入内容。', 'bad');
+    return;
+  }
+  xPublishHumanizerInput.value = xPublishComposer.value;
+  setHumanizerStatus('已从推文汇总载入。', 'ok');
+});
+
+xPublishHumanizerApplyBtn?.addEventListener('click', () => {
+  if (!xPublishHumanizerOutput || !xPublishComposer) return;
+  const t = xPublishHumanizerOutput.value.trim();
+  if (!t) {
+    setHumanizerStatus('输出为空，无法填入。', 'bad');
+    return;
+  }
+  xPublishComposer.value = xPublishHumanizerOutput.value;
+  updateComposerPanelVisibility();
+  syncDraftButtonLabel();
+  syncPostToXLink();
+  scheduleDraftPersist();
+  setHumanizerStatus('已填入推文汇总。', 'ok');
+});
+
+async function runHumanizeApi() {
+  if (!xPublishHumanizerInput || !xPublishHumanizerOutput) return;
+  const text = xPublishHumanizerInput.value.trim();
+  if (!text) {
+    setHumanizerStatus('请输入待润色正文。', 'bad');
+    return;
+  }
+  if (xPublishState.humanizeBusy) return;
+  xPublishState.humanizeBusy = true;
+  if (xPublishHumanizeBtn) xPublishHumanizeBtn.disabled = true;
+  setHumanizerStatus('正在 Humanize…', '');
+  try {
+    const resp = await fetch('/analysis/publish/humanize', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text }),
+    });
+    const data = await resp.json();
+    if (!resp.ok || !data.ok) throw new Error(data.error || ('HTTP ' + resp.status));
+    xPublishHumanizerOutput.value = data.output || '';
+    setHumanizerStatus('完成（' + (data.outputChars || 0) + ' 字）。', 'ok');
+  } catch (err) {
+    setHumanizerStatus(String(err && err.message ? err.message : err), 'bad');
+  } finally {
+    xPublishState.humanizeBusy = false;
+    if (xPublishHumanizeBtn) xPublishHumanizeBtn.disabled = false;
+  }
+}
+
+xPublishHumanizeBtn?.addEventListener('click', () => { void runHumanizeApi(); });
 
 void hydratePostedStampsFromDom();
 

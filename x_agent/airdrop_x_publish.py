@@ -1,10 +1,12 @@
-"""两阶段：空投观察全量热度排序（LLM）→ 选中项生成 X 发帖文案（LLM）。"""
+"""两阶段：空投观察全量热度排序（LLM）→ 选中项生成 X 发帖文案（LLM + humanizer 规则）。"""
 
 from __future__ import annotations
 
 import json
 import re
 from typing import Any, Dict, List
+
+from x_agent.analysis_prompt_template import humanizer_writing_patterns
 
 _URLISH = re.compile(
     r"https?://[^\s\]\)>'\"]+|(?:www\.)[a-z0-9][-a-z0-9.]*[a-z0-9]\.[a-z]{2,}[^\s\]\)>'\"]*",
@@ -15,14 +17,78 @@ _X_TWITTER_HOST = re.compile(
     re.IGNORECASE,
 )
 
+AIRDROP_DRAFT_VARIANT_COUNT = 3
+
+AI_TASTE_BANNED_PHRASES = (
+    "总结如下",
+    "以下是",
+    "值得关注的是",
+    "这表明",
+    "总的来说",
+    "综上所述",
+    "建议关注",
+    "作为AI",
+    "作为 AI",
+    "基于以上分析",
+)
+
+TEMPLATE_OPENING_REWRITES = (
+    (re.compile(r"^这批空投项目"), "空投"),
+    (re.compile(r"^这批"), ""),
+    (re.compile(r"^这类"), ""),
+    (re.compile(r"^这条"), ""),
+    (re.compile(r"^这个"), ""),
+)
+
+_ICON_RE = re.compile("[🔥✨⚠📌🧵🪂👀✅❌💡🔍📝]")
+_SENTENCE_BREAK_RE = re.compile(r"(?<=[。！？!?])\s*(?=[^\n])")
+
+_AIRDROP_DRAFT_TASK_PREFIX = (
+    "You rewrite selected airdrop watch items into Simplified Chinese posts for X (Twitter).\n"
+    "This is not an analyst report. Write like a real account: judgment, hesitation, and voice—not a template.\n\n"
+    "Compliance (always):\n"
+    "- Use only facts from the input JSON; do not invent TVL, user counts, listings, or official announcements.\n"
+    "- No profit promises, no hard shill; uncertainty is fine.\n"
+    "- No clickable links: no http(s)://, t.co, x.com, twitter.com, or bare www URLs.\n"
+    "- Output strict JSON only—no Markdown, no draft sections, no text outside JSON.\n\n"
+    "Creative direction:\n"
+    "- Apply the humanizer anti-AI patterns below to every narrative string you write.\n"
+    "- Let the content drive tone, length, and structure; do not force fixed personas or copy viral tweet templates.\n"
+    "- Each of the 3 variants must feel meaningfully different (angle, rhythm, or how much you say in thread).\n"
+    "- style: one short free-form label you choose (e.g. 「先观望」「偏急」「拆成线程」)—not a preset enum.\n"
+    "- thread: use only when the input warrants it; otherwise [].\n"
+    "- hashtags_line: 0–3 tags, optional; do not repeat the same tags in main_tweet.\n"
+    "- Emoji: use when natural for the voice; never stack icons or add filler lines just to hit a quota.\n\n"
+)
+
+_AIRDROP_DRAFT_TASK_SUFFIX = (
+    "\n\n## Airdrop draft process (JSON, single response)\n"
+    "1. Read selected_airdrop_items in the user message.\n"
+    "2. Internally humanize—remove AI slop, vary rhythm, keep a human pulse (see patterns above).\n"
+    "3. Write exactly "
+    f"{AIRDROP_DRAFT_VARIANT_COUNT} "
+    "variants in Simplified Chinese.\n"
+    "4. Self-check each variant: ai_taste_score 0–10 (0 = very human); if >5, rewrite before output.\n"
+    "5. Set selected_variant_index to the variant you would actually post.\n"
+    "6. Return JSON: {selected_variant_index, variants} where each variant has "
+    "style, main_tweet, thread, hashtags_line, ai_taste_score, ai_taste_notes, needs_rewrite.\n"
+)
+
+
+def build_airdrop_draft_system_prompt() -> str:
+    return _AIRDROP_DRAFT_TASK_PREFIX + humanizer_writing_patterns() + _AIRDROP_DRAFT_TASK_SUFFIX
+
 
 def strip_urls_for_x_publish(text: str) -> str:
-    """去掉可点击外链，降低模型照抄推文链接的概率。"""
+    """去掉可点击外链，降低模型照抄推文链接的概率，同时保留推文换行节奏。"""
     if not text or not isinstance(text, str):
         return ""
     s = _X_TWITTER_HOST.sub("", str(text))
     s = _URLISH.sub("", s)
-    return re.sub(r"\s{2,}", " ", s).strip()
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in s.splitlines()]
+    s = "\n".join(lines)
+    s = re.sub(r"\n{3,}", "\n\n", s)
+    return s.strip()
 
 
 def _sanitize_scalar(v: Any) -> Any:
@@ -142,41 +208,136 @@ def apply_airdrop_rank_response(
     }
 
 
-AIRDROP_DRAFT_SYSTEM = (
-    "你要把给定的「空投观察」若干条（已经过热度筛选）改写成适合发在 X（Twitter）上的中文发帖正文。"
-    "语气：自然、像多年撸毛的老炮在分享自己的观察，可以带一点个人态度，但不要营销号腔，不要「家人们」。\n"
-    "内容要求：\n"
-    "1. 本轮正文里最多覆盖输入中的全部条目（通常 1～3 条）；不要凭空新增项目。\n"
-    "2. 适度加入个人判断式短评（基于输入里的 why / actions，不要编造事实）。\n"
-    "3. 若 likely_actions / 文本里存在可执行步骤，用简短编号列表写出（3～6 步内）；不确定就提醒「自行核对官推/文档」。\n"
-    "4. 适度使用中文关键词与 2～5 个 hashtag（如 #Airdrop #测试网），不要标签刷屏。\n"
-    "5. 严禁输出任何可点击推文链接：不要 http(s)://、不要 t.co/、不要 x.com/、不要 twitter.com/、不要裸 www 域名链。"
-    "如需指代舆情，用「有人在传」「社区在聊」这类表述，不要贴原作者推文 URL。\n"
-    "6. 结尾可加一句轻量风险提示（如 DYOR），非必须。\n"
-    "7. 输出必须是严格 JSON：字段 main_tweet（字符串，主帖正文）, thread（字符串数组，可为空或 1～4 条续帖）, hashtags_line（可选，单独一行标签）。\n"
-    "8. main_tweet 与 thread 内不要重复 hashtags_line 的全部标签，可二选一或轻微重叠。\n"
-    "9. 适度使用 Unicode emoji 点缀语气（例如 🔥✨⚠️📌 等），不要整屏堆满表情，与中文混排要自然、有呼吸感。\n"
-)
-
-
 def build_airdrop_draft_user_message(*, selected_items: List[Dict[str, Any]]) -> str:
     payload = {"selected_airdrop_items": selected_items}
+    banned = "、".join(AI_TASTE_BANNED_PHRASES)
     return (
-        "请将以下 JSON 里的 selected_airdrop_items 改写成 X 发帖 JSON（字段见 system）。\n\n"
+        "Rewrite the JSON below into X post drafts.\n"
+        f"Return exactly {AIRDROP_DRAFT_VARIANT_COUNT} variants that differ in voice/angle; "
+        "let the item content guide how you write—no preset style checklist.\n"
+        f"Avoid AI-report phrasing such as: {banned}.\n"
+        "Apply the humanizer rules from system (natural rhythm, specific, no slop).\n\n"
         f"{json.dumps(payload, ensure_ascii=False)}"
     )
 
 
-def apply_airdrop_draft_response(llm_obj: Dict[str, Any]) -> Dict[str, Any]:
-    main_tweet = str((llm_obj or {}).get("main_tweet") or "").strip()
-    thread_raw = (llm_obj or {}).get("thread")
+def _coerce_ai_taste_score(raw: Any) -> int:
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        return 5
+    return max(0, min(10, v))
+
+
+def _contains_icon(text: str) -> bool:
+    return bool(_ICON_RE.search(text or ""))
+
+
+def _split_into_tweet_lines(text: str) -> List[str]:
+    """把模型返回的一坨纯文案修成更像 X 的短行节奏。"""
+    cleaned = strip_urls_for_x_publish(text)
+    if not cleaned:
+        return []
+    if "\n\n" in cleaned:
+        blocks = [b.strip() for b in cleaned.split("\n\n") if b.strip()]
+        if blocks:
+            return blocks
+    raw_lines: List[str] = []
+    for block in re.split(r"\n+", cleaned):
+        block = block.strip()
+        if not block:
+            continue
+        raw_lines.extend(x.strip() for x in _SENTENCE_BREAK_RE.split(block) if x.strip())
+    return raw_lines or [cleaned]
+
+
+def _rewrite_template_opening(line: str) -> str:
+    """避免模型反复用「这批/这类/这条」这种模板化开场。"""
+    s = (line or "").strip()
+    for pattern, replacement in TEMPLATE_OPENING_REWRITES:
+        rewritten = pattern.sub(replacement, s, count=1).strip()
+        if rewritten != s:
+            rewritten = re.sub(r"^[，,。\s]+", "", rewritten).strip()
+            return rewritten or s
+    return s
+
+
+def _light_format_main_tweet(text: str) -> str:
+    """轻量后处理：去链、改模板开场；仅在完全无 emoji 时补一个 hook，不注入固定套话。"""
+    lines = _split_into_tweet_lines(text)
+    if not lines:
+        return ""
+    lines[0] = _rewrite_template_opening(lines[0])
+    body = "\n\n".join(lines)
+    if not _contains_icon(body) and lines[0]:
+        lines[0] = f"👀 {lines[0]}"
+        body = "\n\n".join(lines)
+    return body
+
+
+def _draft_variant_from_obj(obj: Dict[str, Any], *, default_style: str) -> Dict[str, Any]:
+    style = str((obj or {}).get("style") or default_style).strip() or default_style
+    main_tweet = _light_format_main_tweet(str((obj or {}).get("main_tweet") or "").strip())
+    thread_raw = (obj or {}).get("thread")
     thread: List[str] = []
     if isinstance(thread_raw, list):
-        thread = [str(x).strip() for x in thread_raw if str(x).strip()]
-    hashtags = str((llm_obj or {}).get("hashtags_line") or "").strip()
+        thread = [strip_urls_for_x_publish(str(x).strip()) for x in thread_raw if str(x).strip()]
+        thread = [x for x in thread if x]
+    hashtags = strip_urls_for_x_publish(str((obj or {}).get("hashtags_line") or "").strip())
+    score = _coerce_ai_taste_score((obj or {}).get("ai_taste_score"))
+    needs_rewrite = bool((obj or {}).get("needs_rewrite")) or score > 5
     return {
+        "style": style,
         "main_tweet": main_tweet,
         "thread": thread,
         "hashtags_line": hashtags,
+        "ai_taste_score": score,
+        "ai_taste_notes": str((obj or {}).get("ai_taste_notes") or "").strip(),
+        "needs_rewrite": needs_rewrite,
+    }
+
+
+def _pick_best_draft_variant(variants: List[Dict[str, Any]], requested: Any) -> int:
+    if not variants:
+        return 0
+    try:
+        idx = int(requested)
+    except (TypeError, ValueError):
+        idx = -1
+    if 0 <= idx < len(variants):
+        cand = variants[idx]
+        if cand.get("main_tweet") and not cand.get("needs_rewrite"):
+            return idx
+    scored = [
+        (int(v.get("ai_taste_score") or 5), 1 if v.get("needs_rewrite") else 0, i)
+        for i, v in enumerate(variants)
+        if str(v.get("main_tweet") or "").strip()
+    ]
+    if not scored:
+        return 0
+    return min(scored)[2]
+
+
+def apply_airdrop_draft_response(llm_obj: Dict[str, Any]) -> Dict[str, Any]:
+    raw_variants = (llm_obj or {}).get("variants")
+    variants: List[Dict[str, Any]] = []
+    if isinstance(raw_variants, list):
+        for i, raw in enumerate(raw_variants[:AIRDROP_DRAFT_VARIANT_COUNT]):
+            if isinstance(raw, dict):
+                v = _draft_variant_from_obj(raw, default_style=f"候选 {i + 1}")
+                if v.get("main_tweet"):
+                    variants.append(v)
+    if not variants:
+        v = _draft_variant_from_obj(llm_obj or {}, default_style="默认")
+        if v.get("main_tweet"):
+            variants.append(v)
+    selected_idx = _pick_best_draft_variant(variants, (llm_obj or {}).get("selected_variant_index"))
+    selected = variants[selected_idx] if variants else _draft_variant_from_obj({}, default_style="默认")
+    return {
+        "main_tweet": selected.get("main_tweet") or "",
+        "thread": selected.get("thread") or [],
+        "hashtags_line": selected.get("hashtags_line") or "",
+        "selected_variant_index": selected_idx,
+        "variants": variants,
         "raw": llm_obj,
     }

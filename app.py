@@ -16,13 +16,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, Tag
-from flask import Flask, jsonify, request, Response
+from flask import Flask, jsonify, request, Response, send_from_directory
 from flask_sock import Sock
 from x_agent.analysis_clients import (
     build_analysis_system_prompt,
     build_analysis_user_prompt,
-    call_analysis_model as call_analysis_model_client,
-    call_analysis_model_with_fallback as call_analysis_model_with_fallback_client,
+    build_default_localize_system_prompt,
+    call_analysis_two_stage_with_fallback as call_analysis_two_stage_with_fallback_client,
+    call_chat_completion_with_fallback as call_chat_completion_with_fallback_client,
     call_json_chat_completion_with_fallback as call_json_chat_completion_with_fallback_client,
     normalize_analysis_report,
     ping_openai_compatible_chat as ping_openai_compatible_chat_client,
@@ -39,13 +40,19 @@ from x_agent.analysis_prompt_template import (
     resolve_profile_for_metadata,
     schema_hints,
     validate_prompt_pack,
+    build_standalone_humanizer_system_prompt,
+)
+from x_agent.humanizer import (
+    build_humanize_user_message,
+    normalize_humanize_output,
+    validate_humanize_text,
 )
 from x_agent.analysis_orchestrator import dispatch_pending_analysis as dispatch_pending_analysis_flow, get_pending_analysis_backlog as get_pending_analysis_backlog_flow, load_pending_tweets_for_analysis as load_pending_tweets_for_analysis_flow, maybe_trigger_analysis as maybe_trigger_analysis_flow, run_pending_analysis_once as run_pending_analysis_once_flow
 from x_agent.analysis_runtime import analyze_ingest_batch as analyze_ingest_batch_flow
 from x_agent.analysis_payload import build_analysis_input
 from x_agent.analysis_service import format_analysis_for_telegram, get_analysis_trigger_state, split_telegram_message
 from x_agent.airdrop_x_publish import (
-    AIRDROP_DRAFT_SYSTEM,
+    build_airdrop_draft_system_prompt,
     AIRDROP_RANK_SYSTEM,
     apply_airdrop_draft_response,
     apply_airdrop_rank_response,
@@ -1287,7 +1294,12 @@ def _airdrop_merge_draft_display_text(draft: Dict[str, Any]) -> str:
 def _airdrop_draft_payload_for_store(draft: Dict[str, Any]) -> Dict[str, Any]:
     ft = str(draft.get("full_text") or "").strip()
     if ft:
-        return {"full_text": ft}
+        out: Dict[str, Any] = {"full_text": ft}
+        variants = draft.get("variants")
+        if isinstance(variants, list):
+            out["variants"] = variants
+            out["selected_variant_index"] = draft.get("selected_variant_index", 0)
+        return out
     th = draft.get("thread")
     if not isinstance(th, list):
         th = []
@@ -1295,10 +1307,18 @@ def _airdrop_draft_payload_for_store(draft: Dict[str, Any]) -> Dict[str, Any]:
         "main_tweet": str(draft.get("main_tweet") or ""),
         "thread": [str(x) for x in th],
         "hashtags_line": str(draft.get("hashtags_line") or ""),
+        "style": str(draft.get("style") or ""),
+        "ai_taste_score": draft.get("ai_taste_score"),
+        "ai_taste_notes": str(draft.get("ai_taste_notes") or ""),
+        "needs_rewrite": bool(draft.get("needs_rewrite")),
     }
     merged = _airdrop_merge_draft_display_text(base).strip()
     if merged:
         base["full_text"] = merged
+    variants = draft.get("variants")
+    if isinstance(variants, list):
+        base["variants"] = variants
+        base["selected_variant_index"] = draft.get("selected_variant_index", 0)
     return base
 
 
@@ -1380,11 +1400,13 @@ def _call_analysis_model(prompt_text: str, metadata: Dict[str, Any]) -> tuple[Di
     pack = _snapshot_analysis_prompt_pack()
     prof = resolve_profile_for_metadata(pack, metadata)
     system_prompt = str(prof.get("systemPrompt") or "").strip() or build_analysis_system_prompt()
-    return call_analysis_model_with_fallback_client(
+    localize_system = str(prof.get("localizeSystemPrompt") or "").strip() or build_default_localize_system_prompt()
+    return call_analysis_two_stage_with_fallback_client(
         prompt_text=prompt_text,
         providers=providers,
         analysis_timeout_sec=ANALYSIS_TIMEOUT_SEC,
         system_prompt=system_prompt,
+        localize_system_prompt=localize_system,
         normalize_report=normalize_analysis_report,
     )
 
@@ -1398,6 +1420,18 @@ def _call_publish_json_llm(system: str, user: str, *, temperature: float) -> Tup
         analysis_timeout_sec=ANALYSIS_TIMEOUT_SEC,
         temperature=float(temperature),
     )
+
+
+def _call_humanize_llm(system: str, user: str, *, temperature: float = 0.45) -> str:
+    providers = _llm_providers_resolved()
+    raw = call_chat_completion_with_fallback_client(
+        system_prompt=system,
+        user_prompt=user,
+        providers=providers,
+        analysis_timeout_sec=ANALYSIS_TIMEOUT_SEC,
+        temperature=float(temperature),
+    )
+    return normalize_humanize_output(raw)
 
 
 def _parse_airdrop_watchlist_from_analysis_row(row: Any) -> Tuple[List[Dict[str, Any]], str]:
@@ -2664,7 +2698,11 @@ def analysis_prompt_settings_update():
 def analysis_prompt_settings_preview():
     body = request.get_json(silent=True) or {}
     base = _snapshot_analysis_prompt_pack()
-    overrides = {k: body[k] for k in ("systemPrompt", "userTemplate", "strictOutputKeys") if k in body}
+    overrides = {
+        k: body[k]
+        for k in ("systemPrompt", "userTemplate", "localizeSystemPrompt", "strictOutputKeys")
+        if k in body
+    }
     raw_pid = body.get("profileId")
     profile_id = str(raw_pid).strip() if raw_pid not in (None, "") else None
     merged = merge_preview_profile(base, overrides, profile_id)
@@ -2955,7 +2993,7 @@ def analysis_publish_airdrop_draft():
         cleaned = cleaned[:3]
     user_msg = build_airdrop_draft_user_message(selected_items=cleaned)
     try:
-        parsed, _raw = _call_publish_json_llm(AIRDROP_DRAFT_SYSTEM, user_msg, temperature=0.52)
+        parsed, _raw = _call_publish_json_llm(build_airdrop_draft_system_prompt(), user_msg, temperature=0.52)
     except RuntimeError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 502
     draft = apply_airdrop_draft_response(parsed)
@@ -2972,6 +3010,43 @@ def analysis_publish_airdrop_draft():
     )
     return jsonify({"ok": True, "analysisRunId": run_id, **draft})
 
+
+@app.post("/analysis/publish/humanize")
+def analysis_publish_humanize():
+    """独立 Humanizer：任意纯文本润色，无 JSON / 空投 schema。"""
+    if not _llm_integration_ready():
+        return jsonify({"ok": False, "error": "请先在设置中配置 LLM（Base URL + API Key）。"}), 400
+    body = request.get_json(silent=True) or {}
+    raw_text = body.get("text") if body.get("text") is not None else body.get("input")
+    try:
+        text = validate_humanize_text(str(raw_text or ""))
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    user_msg = build_humanize_user_message(text)
+    try:
+        output = _call_humanize_llm(build_standalone_humanizer_system_prompt(), user_msg, temperature=0.45)
+    except RuntimeError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 502
+    if not output.strip():
+        return jsonify({"ok": False, "error": "模型返回空内容，请重试或换模型。"}), 502
+    return jsonify(
+        {
+            "ok": True,
+            "output": output,
+            "inputChars": len(text),
+            "outputChars": len(output),
+        }
+    )
+
+
+@app.route('/favicon.ico')
+@app.route('/favicon.svg')   # 同时支持两个路径
+def favicon():
+    return send_from_directory(
+        os.path.join(app.root_path, 'static'),
+        'favicon.svg',                    # 文件名
+        mimetype='image/svg+xml'          # 关键：SVG 要用这个 MIME 类型
+    )
 
 def _quiet_werkzeug_success_access_log() -> None:
     """关闭开发服务器对每个成功请求的 INFO 访问行，终端只保留 WARNING+ 与自定义错误块。"""

@@ -449,6 +449,32 @@ class RouteIntegrationTest(unittest.TestCase):
         self.assertEqual(g.status_code, 200)
         self.assertEqual(g.get_json().get('draft', {}).get('main_tweet'), '你好')
 
+    def test_airdrop_publish_save_draft_preserves_variants(self) -> None:
+        payload = {
+            'analysisRunId': 43,
+            'draft': {
+                'full_text': '选中的版本',
+                'variants': [
+                    {
+                        'style': '短句观点型',
+                        'main_tweet': '选中的版本',
+                        'thread': [],
+                        'hashtags_line': '#Airdrop',
+                        'ai_taste_score': 2,
+                    }
+                ],
+                'selected_variant_index': 0,
+            },
+        }
+        w = self.client.post('/analysis/publish/airdrop-save-draft', json=payload)
+        self.assertEqual(w.status_code, 200)
+        g = self.client.get('/analysis/publish/airdrop-saved?analysis_run_id=43')
+        self.assertEqual(g.status_code, 200)
+        draft = g.get_json().get('draft', {})
+        self.assertEqual(draft.get('full_text'), '选中的版本')
+        self.assertEqual(draft.get('selected_variant_index'), 0)
+        self.assertEqual(draft.get('variants', [])[0].get('style'), '短句观点型')
+
     def test_airdrop_mark_posted_and_posted_map(self) -> None:
         m = self.client.post(
             '/analysis/publish/airdrop-mark-posted',

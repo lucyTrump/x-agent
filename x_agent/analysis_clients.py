@@ -5,6 +5,8 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 from x_agent.analysis_prompt_template import (
+    build_localize_system_prompt,
+    build_localize_user_prompt,
     default_profile,
     render_user_prompt,
 )
@@ -18,6 +20,10 @@ def build_analysis_system_prompt() -> str:
 def build_analysis_user_prompt(input_payload: Dict[str, Any]) -> str:
     """内置默认 user 模板渲染（占位符由 analysis_prompt_template 定义）。"""
     return render_user_prompt(str(default_profile().get("userTemplate") or ""), input_payload)
+
+
+def build_default_localize_system_prompt() -> str:
+    return build_localize_system_prompt()
 
 
 def _sanitize_remote_error_detail(text: str) -> str:
@@ -174,6 +180,103 @@ def call_analysis_model(
     return normalize_report(report), raw_text
 
 
+LOCALIZE_RAW_DELIMITER = "\n\n=== localize ===\n\n"
+
+
+def call_analysis_report_localize(
+    report: Dict[str, Any],
+    *,
+    openai_baseurl: str,
+    openai_key: str,
+    openai_model: str,
+    analysis_timeout_sec: int,
+    localize_system_prompt: str,
+    localize_user_prompt: str,
+    normalize_report: Callable[[Dict[str, Any]], Dict[str, Any]] = normalize_analysis_report,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+    temperature: float = 0.35,
+) -> Tuple[Dict[str, Any], str]:
+    """Stage 2: humanize English narratives, translate to zh-CN, same JSON schema."""
+    parsed, raw_text = _call_single_json_chat_completion(
+        system_prompt=localize_system_prompt,
+        user_prompt=localize_user_prompt,
+        openai_baseurl=openai_baseurl,
+        openai_key=openai_key,
+        openai_model=openai_model,
+        analysis_timeout_sec=analysis_timeout_sec,
+        temperature=temperature,
+        urlopen=urlopen,
+    )
+    return normalize_report(parsed), raw_text
+
+
+def call_analysis_report_localize_with_fallback(
+    report: Dict[str, Any],
+    *,
+    providers: List[Dict[str, str]],
+    analysis_timeout_sec: int,
+    localize_system_prompt: str,
+    localize_user_prompt: str,
+    normalize_report: Callable[[Dict[str, Any]], Dict[str, Any]] = normalize_analysis_report,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+    temperature: float = 0.35,
+) -> Tuple[Dict[str, Any], str]:
+    errors: List[str] = []
+    for i, p in enumerate(providers):
+        try:
+            return call_analysis_report_localize(
+                report,
+                openai_baseurl=str((p or {}).get("baseurl") or "").strip(),
+                openai_key=str((p or {}).get("key") or "").strip(),
+                openai_model=str((p or {}).get("model") or "").strip(),
+                analysis_timeout_sec=analysis_timeout_sec,
+                localize_system_prompt=localize_system_prompt,
+                localize_user_prompt=localize_user_prompt,
+                normalize_report=normalize_report,
+                urlopen=urlopen,
+                temperature=temperature,
+            )
+        except RuntimeError as exc:
+            errors.append(f"provider[{i}]({p.get('model', '')}): {exc}")
+    raise RuntimeError(f"本地化阶段所有 provider 均调用失败：{'; '.join(errors)}")
+
+
+def call_analysis_two_stage_with_fallback(
+    *,
+    prompt_text: str,
+    providers: List[Dict[str, str]],
+    analysis_timeout_sec: int,
+    system_prompt: str,
+    localize_system_prompt: str,
+    build_localize_user: Callable[[Dict[str, Any]], str] = build_localize_user_prompt,
+    normalize_report: Callable[[Dict[str, Any]], Dict[str, Any]] = normalize_analysis_report,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+    localize_temperature: float = 0.35,
+) -> Tuple[Dict[str, Any], str]:
+    """Stage 1 analysis JSON (English narratives) → stage 2 humanize + zh-CN."""
+    report_en, raw_en = call_analysis_model_with_fallback(
+        prompt_text=prompt_text,
+        providers=providers,
+        analysis_timeout_sec=analysis_timeout_sec,
+        system_prompt=system_prompt,
+        normalize_report=normalize_report,
+        urlopen=urlopen,
+    )
+    localize_user = build_localize_user(report_en)
+    report_zh, raw_zh = call_analysis_report_localize_with_fallback(
+        report_en,
+        providers=providers,
+        analysis_timeout_sec=analysis_timeout_sec,
+        localize_system_prompt=localize_system_prompt,
+        localize_user_prompt=localize_user,
+        normalize_report=normalize_report,
+        urlopen=urlopen,
+        temperature=localize_temperature,
+    )
+    combined_raw = f"{raw_en}{LOCALIZE_RAW_DELIMITER}{raw_zh}"
+    return report_zh, combined_raw
+
+
 def call_analysis_model_with_fallback(
     *,
     prompt_text: str,
@@ -253,6 +356,82 @@ def _call_single_json_chat_completion(
     if not isinstance(parsed, dict):
         raise RuntimeError("模型返回的 JSON 顶层须为对象")
     return parsed, raw_text
+
+
+def _call_single_chat_completion(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    openai_baseurl: str,
+    openai_key: str,
+    openai_model: str,
+    analysis_timeout_sec: int,
+    temperature: float,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+) -> str:
+    """OpenAI-compatible chat/completions，纯文本输出（无 JSON 模式）。"""
+    if not openai_baseurl or not openai_key:
+        raise RuntimeError("缺少 OPENAI_BASEURL 或 OPENAI_KEY，无法调用模型")
+    endpoint = f"{openai_baseurl}/v1/chat/completions"
+    body: Dict[str, Any] = {
+        "model": openai_model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "temperature": float(temperature),
+    }
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib_request.Request(
+        endpoint,
+        data=data,
+        headers={
+            "Authorization": f"Bearer {openai_key}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=max(5, int(analysis_timeout_sec))) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib_error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"模型调用失败 HTTP {exc.code}: {detail[:500]}") from exc
+    except urllib_error.URLError as exc:
+        raise RuntimeError(f"模型调用失败: {exc}") from exc
+
+    raw_text = extract_chat_message_text(payload)
+    if not raw_text:
+        raise RuntimeError("模型返回空内容")
+    return raw_text
+
+
+def call_chat_completion_with_fallback(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    providers: List[Dict[str, str]],
+    analysis_timeout_sec: int,
+    temperature: float = 0.45,
+    urlopen: Callable[..., Any] = urllib_request.urlopen,
+) -> str:
+    """依次尝试 providers；返回助手纯文本。"""
+    errors: List[str] = []
+    for i, p in enumerate(providers):
+        try:
+            return _call_single_chat_completion(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                openai_baseurl=str((p or {}).get("baseurl") or "").strip(),
+                openai_key=str((p or {}).get("key") or "").strip(),
+                openai_model=str((p or {}).get("model") or "").strip(),
+                analysis_timeout_sec=analysis_timeout_sec,
+                temperature=temperature,
+                urlopen=urlopen,
+            )
+        except RuntimeError as exc:
+            errors.append(f"provider[{i}]({p.get('model', '')}): {exc}")
+    raise RuntimeError(f"所有 provider 均调用失败：{'; '.join(errors)}")
 
 
 def call_json_chat_completion_with_fallback(
